@@ -1,0 +1,26 @@
+[project]
+name = "research-paper-assistant"
+version = "0.1.0"
+description = "Private research libraries with traceable paper evidence"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115,<1", "fastapi-users[sqlalchemy]>=14,<16", "uvicorn>=0.34,<1",
+  "sqlalchemy[asyncio]>=2.0,<2.1", "alembic>=1.14,<2", "aiosqlite>=0.21,<1",
+  "asyncpg>=0.30,<1", "pydantic-settings>=2.8,<3", "python-multipart>=0.0.20,<1",
+  "pypdf>=6,<7"
+]
+
+[project.optional-dependencies]
+dev = ["httpx>=0.28,<1", "pytest>=8,<9", "pytest-asyncio>=1,<2", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B008", "E501"]

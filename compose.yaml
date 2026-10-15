@@ -1,0 +1,53 @@
+services:
+  database:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: research
+      POSTGRES_PASSWORD: local-development-only
+      POSTGRES_DB: research
+    volumes:
+      - database_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U research -d research"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    command: ["sh", "-c", "python scripts/setup.py && python -m uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"]
+    environment:
+      RPA_ENVIRONMENT: local
+      RPA_DATABASE_URL: postgresql+asyncpg://research:local-development-only@database/research
+      RPA_DATA_DIR: /data
+      RPA_AUTH_SECRET: ${RPA_AUTH_SECRET:?Run python scripts/setup.py locally first}
+    volumes:
+      - object_data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      database:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    build: .
+    command: ["python", "-m", "app.worker"]
+    environment:
+      RPA_ENVIRONMENT: local
+      RPA_DATABASE_URL: postgresql+asyncpg://research:local-development-only@database/research
+      RPA_DATA_DIR: /data
+      RPA_AUTH_SECRET: ${RPA_AUTH_SECRET:?Run python scripts/setup.py locally first}
+    volumes:
+      - object_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  database_data:
+  object_data:
