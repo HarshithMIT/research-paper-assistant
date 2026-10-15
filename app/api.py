@@ -24,6 +24,7 @@ from sqlalchemy import delete, func, select, update
 from .auth import current_user
 from .db import get_session
 from .errors import Problem
+from .export import answer_markdown
 from .grounding import Evidence, GroundingError, resolve_answer
 from .models import (
     AccessToken,
@@ -464,6 +465,23 @@ async def submit_feedback(answer_id: uuid.UUID, data: FeedbackInput,
     await session.commit()
     return {"answer_id": str(answer_id), "verdict": existing.verdict,
             "issue": existing.issue, "comment": existing.comment}
+
+
+@router.get("/answers/{answer_id}/export")
+async def export_answer(answer_id: uuid.UUID, user=Depends(current_user),
+                        session=Depends(get_session)):
+    record = await session.scalar(select(AnswerRecord).where(
+        AnswerRecord.id == answer_id, AnswerRecord.owner_id == user.id))
+    if not record:
+        raise Problem(404, "NOT_FOUND", "Resource not found.")
+    paper = await owned_paper(session, user, record.paper_id)
+    if paper.active_generation_id != record.generation_id:
+        raise Problem(409, "SOURCE_CHANGED", "The saved answer uses an older extraction.")
+    if record.result.get("status") != "answered":
+        raise Problem(409, "EXPORT_NOT_AVAILABLE", "Only completed answers can be exported.")
+    return Response(answer_markdown(record, paper), media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="answer-{answer_id}.md"',
+                 "Cache-Control": "private, no-store"})
 
 
 @router.get("/jobs/{job_id}")

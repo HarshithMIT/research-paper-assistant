@@ -117,6 +117,10 @@ async def test_answer_requires_notice_and_rechecks_source(client, text_pdf):
     answer_id = response.json()["answer_id"]
     history = (await http.get(f"/api/v1/papers/{paper_id}/answers")).json()
     assert history["items"][0]["answer_id"] == answer_id
+    export = await http.get(f"/api/v1/answers/{answer_id}/export")
+    assert export.status_code == 200
+    assert "physical PDF page 2" in export.text and "small samples" in export.text
+    assert "attachment" in export.headers["content-disposition"]
     bad_feedback = await mutate(http, "POST", f"/answers/{answer_id}/feedback",
         json={"verdict": "helpful", "issue": "wrong_citation"})
     assert bad_feedback.status_code == 422
@@ -128,6 +132,7 @@ async def test_answer_requires_notice_and_rechecks_source(client, text_pdf):
     await mutate(http, "POST", "/auth/session/logout")
     await register(http, "different@example.org")
     assert (await http.get(f"/api/v1/papers/{paper_id}/answers")).status_code == 404
+    assert (await http.get(f"/api/v1/answers/{answer_id}/export")).status_code == 404
     assert (await mutate(http, "POST", f"/answers/{answer_id}/feedback",
             json={"verdict": "helpful"})).status_code == 404
     await mutate(http, "POST", "/auth/session/logout")

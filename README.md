@@ -1,6 +1,6 @@
 # Research Paper Assistant
 
-A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, keyword passage search, review of weak extractions, deletion, and a consent-gated grounded answer baseline with saved answer history and feedback. Hosted answers require an OpenAI API key. It does not yet compare papers.
+A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, keyword passage search, review of weak extractions, deletion, and a consent-gated grounded answer baseline with saved history, feedback, and Markdown export. Hosted answers require an OpenAI API key. It does not yet compare papers.
 
 ## Run on Windows
 
@@ -57,7 +57,7 @@ The tests cover authentication, CSRF and origin checks, account isolation, quota
 | FR08 | OpenAI processing notice and per-account acceptance are implemented. External calls remain disabled without a local API key. |
 | FR09–14 | Durable database jobs, page text snapshots, offsets, page-bounded chunks, partial extraction review, retry, and OCR detection are implemented. Embedding generations, geometry, robust multi-column/table handling, and reindexing remain. |
 | FR15–20 | A private BM25 keyword passage search is available for development. Vector/hybrid retrieval and reranking remain. |
-| FR21–33 | A single-paper, BM25-retrieved answer baseline is implemented with structured output, exact-quote checks, server-owned page citations, and abstention. Answers and one editable feedback record per answer are stored locally and removed with the paper. An exploratory, resumable local Recall@5 runner validates labeled spans and pins run artifacts. Semantic support still requires human evaluation. Multi-turn conversations, comparison, exports, full evaluation, and cost tracking remain. |
+| FR21–33 | A single-paper, BM25-retrieved answer baseline is implemented with structured output, exact-quote checks, server-owned page citations, and abstention. Answers and one editable feedback record per answer are stored locally and removed with the paper; current completed answers can be exported as Markdown with provenance. An exploratory, resumable local Recall@5 runner validates labeled spans and pins run artifacts. Semantic support still requires human evaluation. Multi-turn conversations, comparison, other export formats, full evaluation, and cost tracking remain. |
 | NFR01–12 | Tests currently cover parts of security, privacy, and reproducibility. Benchmarks, public security controls, recovery, usability, and accessibility reviews remain. |
 
 The application is intentionally limited to local use. Do not expose it to the internet. Search results are excerpts from extracted pages; they are not generated answers or verified scientific claims.
@@ -77,7 +77,7 @@ OpenAI's [GPT-6 Luna model page](https://developers.openai.com/api/docs/models/g
 
 1. Connect and live-test the chosen OpenAI provider after the owner configures a key; choose a reranking method and set usage budgets.
 2. Add vector generations and hybrid retrieval, then evaluate citation faithfulness and retrieval quality against the keyword answer baseline.
-3. Add multi-turn conversation, comparison, exports, usage budgets, and the complete generation/human evaluation runner.
+3. Add multi-turn conversation, comparison, usage budgets, and the complete generation/human evaluation runner.
 4. Build the human-reviewed benchmark, run all release gates, and test Docker, deployment, backups, accessibility, and usability.
 
 The controlling requirement document is `Research_Paper_Assistant_SRS.docx` supplied by the project owner; it is reference material, not a runtime configuration file.
