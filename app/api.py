@@ -5,6 +5,7 @@ import hashlib
 import uuid
 from datetime import UTC, timedelta
 from pathlib import PurePosixPath
+from typing import Literal
 
 from fastapi import (
     APIRouter,
@@ -26,6 +27,8 @@ from .errors import Problem
 from .grounding import Evidence, GroundingError, resolve_answer
 from .models import (
     AccessToken,
+    AnswerFeedback,
+    AnswerRecord,
     Chunk,
     Deletion,
     Generation,
@@ -75,6 +78,13 @@ class NoticeAcceptance(BaseModel):
 class QuestionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     question: str = Field(min_length=3, max_length=500)
+
+
+class FeedbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    verdict: Literal["helpful", "not_helpful"]
+    issue: Literal["unsupported", "wrong_citation", "incomplete", "other"] | None = None
+    comment: str | None = Field(default=None, max_length=1000)
 
 
 class MetadataInput(BaseModel):
@@ -392,17 +402,68 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
         generated = await provider.answer(data.question, evidence)
     except ProviderError as exc:
         raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
-    # Check ownership and active generation again after the external call. Deletion or
-    # reindexing while the model was running must never expose a stale citation.
-    async with request.app.state.sessions() as fresh:
-        current = await owned_paper(fresh, user, paper_id)
-        if current.state != "ready" or current.active_generation_id != generation_id:
-            raise Problem(409, "SOURCE_CHANGED", "The paper changed while answering. Try again.")
     try:
         result = resolve_answer(generated, evidence, str(paper.id), str(generation_id))
     except GroundingError as exc:
         raise Problem(502, "CITATION_VALIDATION_FAILED", "The model returned an invalid citation.", True) from exc
-    return {**result, "retrieval_mode": "keyword_only", "model": provider.model}
+    # Serialize with deletion after the external call. The record and generation
+    # recheck commit together, so a deleted or reindexed source cannot be cited.
+    async with request.app.state.sessions() as fresh:
+        await lock_account(fresh, user)
+        current = await owned_paper(fresh, user, paper_id)
+        if current.state != "ready" or current.active_generation_id != generation_id:
+            raise Problem(409, "SOURCE_CHANGED", "The paper changed while answering. Try again.")
+        record = AnswerRecord(owner_id=user.id, paper_id=paper_id,
+            generation_id=generation_id, question=data.question, result=result,
+            retrieval_mode="keyword_only", model_id=provider.model)
+        fresh.add(record)
+        await fresh.commit()
+    return {"answer_id": str(record.id), **result, "retrieval_mode": "keyword_only",
+            "model": provider.model}
+
+
+def answer_json(row: AnswerRecord, active_generation_id: uuid.UUID):
+    return {"answer_id": str(row.id), "paper_id": str(row.paper_id),
+            "question": row.question, "created_at": row.created_at.isoformat(),
+            "stale": row.generation_id != active_generation_id,
+            "retrieval_mode": row.retrieval_mode, "model": row.model_id,
+            **row.result}
+
+
+@router.get("/papers/{paper_id}/answers")
+async def answer_history(paper_id: uuid.UUID, offset: int = Query(0, ge=0),
+                         limit: int = Query(20, ge=1, le=100),
+                         user=Depends(current_user), session=Depends(get_session)):
+    paper = await owned_paper(session, user, paper_id)
+    rows = list(await session.scalars(select(AnswerRecord).where(
+        AnswerRecord.paper_id == paper_id, AnswerRecord.owner_id == user.id)
+        .order_by(AnswerRecord.created_at.desc(), AnswerRecord.id.desc())
+        .offset(offset).limit(limit + 1)))
+    return {"items": [answer_json(row, paper.active_generation_id) for row in rows[:limit]],
+            "next_offset": offset + limit if len(rows) > limit else None}
+
+
+@router.post("/answers/{answer_id}/feedback")
+async def submit_feedback(answer_id: uuid.UUID, data: FeedbackInput,
+                          user=Depends(current_user), session=Depends(get_session)):
+    if data.verdict == "helpful" and data.issue is not None:
+        raise Problem(422, "FEEDBACK_INVALID", "A helpful answer cannot have an issue category.")
+    await lock_account(session, user)
+    record = await session.scalar(select(AnswerRecord).where(
+        AnswerRecord.id == answer_id, AnswerRecord.owner_id == user.id))
+    if not record:
+        raise Problem(404, "NOT_FOUND", "Resource not found.")
+    await owned_paper(session, user, record.paper_id)
+    existing = await session.scalar(select(AnswerFeedback).where(
+        AnswerFeedback.answer_id == answer_id, AnswerFeedback.owner_id == user.id))
+    if existing is None:
+        existing = AnswerFeedback(answer_id=answer_id, owner_id=user.id)
+        session.add(existing)
+    existing.verdict, existing.issue, existing.comment = data.verdict, data.issue, data.comment
+    existing.created_at = now()
+    await session.commit()
+    return {"answer_id": str(answer_id), "verdict": existing.verdict,
+            "issue": existing.issue, "comment": existing.comment}
 
 
 @router.get("/jobs/{job_id}")
@@ -429,6 +490,13 @@ async def purge_deleted(app):
             papers = list(await session.scalars(select(Paper).where(Paper.owner_id == user.id, Paper.deleted_at.is_not(None))))
             for paper in papers:
                 await asyncio.to_thread(app.state.storage.delete, paper.object_key)
+                answer_ids = list(await session.scalars(select(AnswerRecord.id).where(
+                    AnswerRecord.paper_id == paper.id)))
+                if answer_ids:
+                    await session.execute(delete(AnswerFeedback).where(
+                        AnswerFeedback.answer_id.in_(answer_ids)))
+                    await session.execute(delete(AnswerRecord).where(
+                        AnswerRecord.id.in_(answer_ids)))
                 generation_ids = list(await session.scalars(select(Generation.id).where(Generation.paper_id == paper.id)))
                 if generation_ids:
                     await session.execute(delete(Chunk).where(Chunk.generation_id.in_(generation_ids)))

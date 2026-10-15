@@ -4,9 +4,11 @@ import json
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from app.grounding import Evidence, GroundingError, ModelAnswer, resolve_answer
 from app.ingestion import run_once
+from app.models import AnswerFeedback, AnswerRecord
 from app.openai_provider import OpenAIAnswerProvider
 from tests.conftest import library, mutate, register, upload
 
@@ -112,7 +114,28 @@ async def test_answer_requires_notice_and_rechecks_source(client, text_pdf):
     assert response.status_code == 200, response.text
     assert response.json()["claims"][0]["citation"]["physical_page"] == 2
     assert response.json()["retrieval_mode"] == "keyword_only"
+    answer_id = response.json()["answer_id"]
+    history = (await http.get(f"/api/v1/papers/{paper_id}/answers")).json()
+    assert history["items"][0]["answer_id"] == answer_id
+    bad_feedback = await mutate(http, "POST", f"/answers/{answer_id}/feedback",
+        json={"verdict": "helpful", "issue": "wrong_citation"})
+    assert bad_feedback.status_code == 422
+    feedback = await mutate(http, "POST", f"/answers/{answer_id}/feedback",
+        json={"verdict": "not_helpful", "issue": "incomplete", "comment": "Missed a caveat"})
+    assert feedback.status_code == 200
+    assert feedback.json()["issue"] == "incomplete"
     assert fake.calls == 1
+    await mutate(http, "POST", "/auth/session/logout")
+    await register(http, "different@example.org")
+    assert (await http.get(f"/api/v1/papers/{paper_id}/answers")).status_code == 404
+    assert (await mutate(http, "POST", f"/answers/{answer_id}/feedback",
+            json={"verdict": "helpful"})).status_code == 404
+    await mutate(http, "POST", "/auth/session/logout")
+    await mutate(http, "POST", "/auth/session/login",
+                 data={"username": "answer@example.org", "password": "a long test password 123"})
     await mutate(http, "DELETE", f"/papers/{paper_id}")
     missing = await mutate(http, "POST", f"/papers/{paper_id}/answers", json=question)
     assert missing.status_code == 404 and fake.calls == 1
+    async with app.state.sessions() as session:
+        assert not list(await session.scalars(select(AnswerRecord)))
+        assert not list(await session.scalars(select(AnswerFeedback)))

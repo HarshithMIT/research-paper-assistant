@@ -1,6 +1,6 @@
 # Research Paper Assistant
 
-A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, keyword passage search, review of weak extractions, deletion, and a consent-gated grounded answer baseline. Hosted answers require an OpenAI API key. It does not yet compare papers.
+A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, keyword passage search, review of weak extractions, deletion, and a consent-gated grounded answer baseline with saved answer history and feedback. Hosted answers require an OpenAI API key. It does not yet compare papers.
 
 ## Run on Windows
 
@@ -46,7 +46,7 @@ Docker was not available on the development machine, so this path has not yet be
 npm run build --prefix web
 ```
 
-The tests cover authentication, CSRF and origin checks, account isolation, quota races, PDF validation and deduplication, deletion, OCR-required errors, partial extraction review, passage offsets, consent gating, provider request shape, and server-owned citation checks. The provider test uses a fake HTTP transport; a live OpenAI call remains untested until an account key is supplied. The parser runs in a child process with a 60-second timeout; on Linux it also has CPU and memory limits. Windows local execution does not yet provide a network-isolated parser sandbox.
+The tests cover authentication, CSRF and origin checks, account isolation, quota races, PDF validation and deduplication, deletion, OCR-required errors, partial extraction review, passage offsets, consent gating, provider request shape, server-owned citation checks, answer-history isolation, feedback, and cleanup. The provider test uses a fake HTTP transport; a live OpenAI call remains untested until an account key is supplied. The parser runs in a child process with a 60-second timeout; on Linux it also has CPU and memory limits. Windows local execution does not yet provide a network-isolated parser sandbox.
 
 ## Development status
 
@@ -57,7 +57,7 @@ The tests cover authentication, CSRF and origin checks, account isolation, quota
 | FR08 | OpenAI processing notice and per-account acceptance are implemented. External calls remain disabled without a local API key. |
 | FR09–14 | Durable database jobs, page text snapshots, offsets, page-bounded chunks, partial extraction review, retry, and OCR detection are implemented. Embedding generations, geometry, robust multi-column/table handling, and reindexing remain. |
 | FR15–20 | A private BM25 keyword passage search is available for development. Vector/hybrid retrieval and reranking remain. |
-| FR21–33 | A single-paper, keyword-retrieved answer baseline is implemented with structured output, exact-quote checks, server-owned page citations, and abstention. Semantic support still requires human evaluation. Conversations, comparison, exports, feedback, evaluation, and cost tracking remain. |
+| FR21–33 | A single-paper, BM25-retrieved answer baseline is implemented with structured output, exact-quote checks, server-owned page citations, and abstention. Answers and one editable feedback record per answer are stored locally and removed with the paper. Semantic support still requires human evaluation. Multi-turn conversations, comparison, exports, evaluation, and cost tracking remain. |
 | NFR01–12 | Tests currently cover parts of security, privacy, and reproducibility. Benchmarks, public security controls, recovery, usability, and accessibility reviews remain. |
 
 The application is intentionally limited to local use. Do not expose it to the internet. Search results are excerpts from extracted pages; they are not generated answers or verified scientific claims.

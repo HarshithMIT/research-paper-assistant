@@ -128,6 +128,30 @@ class Chunk(Base):
     embedding_model_id: Mapped[str] = mapped_column(String(100), default="none-keyword-only")
 
 
+class AnswerRecord(Base):
+    __tablename__ = "answer_records"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"), index=True)
+    paper_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("papers.id"), index=True)
+    generation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("generations.id"), index=True)
+    question: Mapped[str] = mapped_column(String(500))
+    result: Mapped[dict] = mapped_column(JSON)
+    retrieval_mode: Mapped[str] = mapped_column(String(50))
+    model_id: Mapped[str] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class AnswerFeedback(Base):
+    __tablename__ = "answer_feedback"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    answer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("answer_records.id"), unique=True)
+    owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"), index=True)
+    verdict: Mapped[str] = mapped_column(String(20))
+    issue: Mapped[str | None] = mapped_column(String(30))
+    comment: Mapped[str | None] = mapped_column(String(1000))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
 class IdempotencyRecord(Base):
     __tablename__ = "idempotency"
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("user.id"), primary_key=True)

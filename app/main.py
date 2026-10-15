@@ -39,7 +39,7 @@ def create_app(settings: Settings | None = None):
     async def lifespan(app):
         async with engine.connect() as connection:
             revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-            if revision != "0002":
+            if revision != "0003":
                 raise RuntimeError("Database migration required. Run: python scripts/setup.py")
         cleanup = asyncio.create_task(cleanup_loop(app))
         yield

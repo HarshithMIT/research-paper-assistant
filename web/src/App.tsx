@@ -67,7 +67,7 @@ type UploadRow = { id: string; file: File; status: 'uploading' | 'done' | 'faile
 type DialogState = { kind: 'create' | 'rename' | 'delete-library' | 'account' } | { kind: 'edit' | 'delete-paper'; paper: Paper } | null;
 type Passage = { chunk_id: string; physical_page: number; start_offset: number; end_offset: number; excerpt: string; source_hash: string };
 type ProcessingNotice = { version: string; external_inference_enabled: boolean; accepted: boolean; provider: string; generator_model: string; text: string };
-type Answer = { status: 'answered' | 'abstained' | 'needs_clarification'; message: string; retrieval_mode: string; model: string | null; claims: { text: string; supporting_quote: string; citation: { physical_page: number; printed_page_label: string | null; excerpt: string } }[] };
+type Answer = { answer_id?: string; question?: string; created_at?: string; stale?: boolean; status: 'answered' | 'abstained' | 'needs_clarification'; message: string; retrieval_mode: string; model: string | null; claims: { text: string; supporting_quote: string; citation: { physical_page: number; printed_page_label: string | null; excerpt: string } }[] };
 const statusText: Record<string, string> = { uploaded: 'Waiting for processing', parsing: 'Reading PDF', indexing: 'Indexing', needs_review: 'Needs review', failed: 'Could not process', ready: 'Searchable' };
 
 export default function App() {
@@ -91,6 +91,8 @@ export default function App() {
   const [detailError, setDetailError] = useState('');
   const [processingNotice, setProcessingNotice] = useState<ProcessingNotice | null>(null);
   const [answer, setAnswer] = useState<Answer | null>(null);
+  const [answerHistory, setAnswerHistory] = useState<Answer[]>([]);
+  const [feedbackMessage, setFeedbackMessage] = useState('');
   const [asking, setAsking] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const active = libraries.find(x => x.library_id === selected);
@@ -136,8 +138,15 @@ export default function App() {
   }
   function openDialog(value: DialogState) { setModalError(''); setDialog(value); }
   async function openPaper(paper: Paper) {
-    setDetailError(''); setPassages([]); setAnswer(null);
-    try { setDetail(await api<Paper>(`/papers/${paper.paper_id}`)); }
+    setDetailError(''); setPassages([]); setAnswer(null); setAnswerHistory([]); setFeedbackMessage('');
+    try {
+      const current = await api<Paper>(`/papers/${paper.paper_id}`);
+      setDetail(current);
+      if (current.status === 'ready') {
+        const history = await api<{ items: Answer[] }>(`/papers/${paper.paper_id}/answers?limit=20`);
+        setAnswerHistory(history.items);
+      }
+    }
     catch (e) { setError(message(e)); }
   }
   async function searchPaper(e: FormEvent<HTMLFormElement>) {
@@ -157,8 +166,20 @@ export default function App() {
     if (!question) return;
     setAsking(true); setDetailError(''); setAnswer(null);
     try {
-      setAnswer(await api<Answer>(`/papers/${detail.paper_id}/answers`, { method: 'POST', body: JSON.stringify({ question }) }));
+      const result = await api<Answer>(`/papers/${detail.paper_id}/answers`, { method: 'POST', body: JSON.stringify({ question }) });
+      setAnswer(result); setFeedbackMessage('');
+      if (result.answer_id) {
+        const history = await api<{ items: Answer[] }>(`/papers/${detail.paper_id}/answers?limit=20`);
+        setAnswerHistory(history.items);
+      }
     } catch (e) { setDetailError(message(e)); } finally { setAsking(false); }
+  }
+  async function rateAnswer(verdict: 'helpful' | 'not_helpful') {
+    if (!answer?.answer_id) return;
+    try {
+      await api(`/answers/${answer.answer_id}/feedback`, { method: 'POST', body: JSON.stringify({ verdict, issue: verdict === 'not_helpful' ? 'other' : null }) });
+      setFeedbackMessage('Feedback saved. Thank you.');
+    } catch (e) { setDetailError(message(e)); }
   }
   async function uploadOne(row: UploadRow, libraryId: string) {
     setUploads(old => old.map(x => x.id === row.id ? { ...x, status: 'uploading', detail: 'Uploading…' } : x));
@@ -248,7 +269,8 @@ export default function App() {
           {!processingNotice?.external_inference_enabled ? <p className="notice">Hosted answers are not configured yet. See the project README for API key setup.</p>
             : !processingNotice.accepted ? <div className="notice"><p>{processingNotice.text}</p><button className="secondary" onClick={async () => { try { await api('/processing-notice/accept', { method: 'POST', body: JSON.stringify({ version: processingNotice.version }) }); setProcessingNotice({ ...processingNotice, accepted: true }); } catch (e) { setDetailError(message(e)); } }}>Accept and enable questions</button></div>
               : <form onSubmit={e => void askPaper(e)} className="passage-form"><input name="question" aria-label="Question for this paper" required minLength={3} maxLength={500} placeholder="What does the paper say about…?" /><button className="secondary" disabled={asking}>{asking ? 'Answering…' : 'Ask'}</button></form>}
-          {answer && <div className="answer-result" role="status">{answer.status === 'answered' ? answer.claims.map((claim, index) => <article className="passage" key={index}><p>{claim.text}</p><div><span>Evidence: “{claim.supporting_quote}”</span><a href={`/api/v1/papers/${detail.paper_id}/file#page=${claim.citation.physical_page}`} target="_blank" rel="noreferrer">Page {claim.citation.physical_page} <ExternalLink size={13} /></a></div></article>) : <p className="notice">{answer.message}</p>}<p className="quiet">{answer.retrieval_mode.replace('_', ' ')} · {answer.model ?? 'No model call'}</p></div>}
+          {answer && <div className="answer-result" role="status">{answer.stale && <p className="notice">This saved answer uses an older extraction. Ask again for current citations.</p>}{answer.status === 'answered' ? answer.claims.map((claim, index) => <article className="passage" key={index}><p>{claim.text}</p><div><span>Evidence: “{claim.supporting_quote}”</span>{!answer.stale && <a href={`/api/v1/papers/${detail.paper_id}/file#page=${claim.citation.physical_page}`} target="_blank" rel="noreferrer">Page {claim.citation.physical_page} <ExternalLink size={13} /></a>}</div></article>) : <p className="notice">{answer.message}</p>}<p className="quiet">{answer.retrieval_mode.replace('_', ' ')} · {answer.model ?? 'No model call'}</p>{answer.answer_id && <div className="dialog-actions"><button className="text-button" onClick={() => void rateAnswer('helpful')}>Helpful</button><button className="text-button" onClick={() => void rateAnswer('not_helpful')}>Needs work</button></div>}{feedbackMessage && <p className="success">{feedbackMessage}</p>}</div>}
+          {answerHistory.length > 0 && <div className="answer-history"><h4>Recent questions</h4>{answerHistory.map(saved => <button className="text-button" key={saved.answer_id} onClick={() => { setAnswer(saved); setFeedbackMessage(''); }}>{saved.question} · {saved.created_at ? new Date(saved.created_at).toLocaleDateString() : ''}</button>)}</div>}
         </div>
       </>}
       {detailError && <p className="error" role="alert">{detailError}</p>}

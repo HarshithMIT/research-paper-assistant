@@ -13,4 +13,7 @@
 .passage p{font-size:11px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin:9px 0 0}
 .review-action{background:#fbf8ef;border:1px solid #ebe4ce;border-radius:7px;padding:13px;margin:12px 0}
 .review-action p{font-size:11px;color:#736448;line-height:1.6;margin-bottom:10px}
+.answer-history{border-top:1px solid #e6ebe1;margin-top:20px;padding-top:17px}
+.answer-history .text-button{display:block;text-align:left;margin:10px 0;overflow-wrap:anywhere}
+.answer-result .dialog-actions{justify-content:flex-start;margin-top:10px}
 @media(max-width:460px){.passage-form{flex-direction:column}.passage>div{flex-direction:column;gap:3px}}
