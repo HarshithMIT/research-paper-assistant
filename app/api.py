@@ -23,6 +23,7 @@ from sqlalchemy import delete, func, select, update
 from .auth import current_user
 from .db import get_session
 from .errors import Problem
+from .grounding import Evidence, GroundingError, resolve_answer
 from .models import (
     AccessToken,
     Chunk,
@@ -37,10 +38,13 @@ from .models import (
     User,
     now,
 )
+from .openai_provider import EMBEDDING_MODEL, GENERATOR_MODEL, ProviderError
 from .pdf import validate_pdf
+from .retrieval import rank_chunks, terms
 from .security import csrf_token
 
 router = APIRouter(prefix="/api/v1")
+PROVIDER_NOTICE_VERSION = "openai-text-2026-10-16"
 
 
 class LibraryInput(BaseModel):
@@ -62,6 +66,15 @@ class Acknowledgment(BaseModel):
 
 class RetryInput(BaseModel):
     failed_job_id: uuid.UUID
+
+
+class NoticeAcceptance(BaseModel):
+    version: str
+
+
+class QuestionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question: str = Field(min_length=3, max_length=500)
 
 
 class MetadataInput(BaseModel):
@@ -150,9 +163,25 @@ async def me(request: Request, user=Depends(current_user), session=Depends(get_s
 
 
 @router.get("/processing-notice")
-async def notice():
-    return {"version": "local-2026-10-15", "external_inference_enabled": False, "providers": [],
-        "text": "PDFs and account data stay on this computer. No document data is sent to AI providers. External processing will require a separate notice and your acceptance when a provider is configured."}
+async def notice(request: Request, user=Depends(current_user)):
+    enabled = request.app.state.answer_provider is not None
+    return {"version": PROVIDER_NOTICE_VERSION, "external_inference_enabled": enabled,
+        "accepted": user.notice_version == PROVIDER_NOTICE_VERSION,
+        "provider": "OpenAI", "generator_model": GENERATOR_MODEL,
+        "planned_embedding_model": EMBEDDING_MODEL,
+        "text": "When you ask a question, its text and up to eight extracted PDF excerpts are sent to OpenAI for an answer. The original PDF and your account identifier are not sent. OpenAI says API data is not used to train models by default; abuse-monitoring logs may be retained for up to 30 days. Model responses are requested with storage disabled. This development build does not yet send text for embeddings."}
+
+
+@router.post("/processing-notice/accept")
+async def accept_notice(data: NoticeAcceptance, user=Depends(current_user),
+                        session=Depends(get_session)):
+    if data.version != PROVIDER_NOTICE_VERSION:
+        raise Problem(409, "NOTICE_CHANGED", "Review the current processing notice.")
+    await lock_account(session, user)
+    user.notice_version = PROVIDER_NOTICE_VERSION
+    user.notice_accepted_at = now()
+    await session.commit()
+    return {"accepted": True, "version": PROVIDER_NOTICE_VERSION}
 
 
 @router.post("/libraries", status_code=201)
@@ -315,18 +344,65 @@ async def search_passages(paper_id: uuid.UUID, query: str = Query(min_length=1, 
     paper = await owned_paper(session, user, paper_id)
     if paper.state != "ready" or not paper.active_generation_id:
         raise Problem(409, "PAPER_NOT_READY", "This paper is not searchable yet.")
-    terms = list(dict.fromkeys(query.lower().split()))[:12]
-    if not terms:
+    if not terms(query):
         raise Problem(422, "QUERY_INVALID", "Enter a search term.")
     chunks = list(await session.scalars(select(Chunk).where(
-        Chunk.generation_id == paper.active_generation_id,
-        *[Chunk.text.icontains(term, autoescape=True) for term in terms])
-        .limit(200)))
-    chunks.sort(key=lambda c: (-sum(c.text.lower().count(t) for t in terms), c.physical_page, c.start_offset))
+        Chunk.generation_id == paper.active_generation_id)))
+    ranked = rank_chunks(chunks, query)
     return {"paper_id": str(paper.id), "generation_id": str(paper.active_generation_id),
         "mode": "keyword_only", "items": [{"chunk_id": str(c.id), "physical_page": c.physical_page,
             "start_offset": c.start_offset, "end_offset": c.end_offset,
-            "excerpt": c.text, "source_hash": c.content_hash} for c in chunks[:20]]}
+            "excerpt": c.text, "source_hash": c.content_hash} for c in ranked]}
+
+
+@router.post("/papers/{paper_id}/answers")
+async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Request,
+                          user=Depends(current_user), session=Depends(get_session)):
+    provider = request.app.state.answer_provider
+    if provider is None:
+        raise Problem(503, "INFERENCE_NOT_CONFIGURED", "Question answering needs an API key.")
+    if user.notice_version != PROVIDER_NOTICE_VERSION:
+        raise Problem(409, "NOTICE_REQUIRED", "Review and accept the external processing notice.")
+    paper = await owned_paper(session, user, paper_id)
+    if paper.state != "ready" or not paper.active_generation_id:
+        raise Problem(409, "PAPER_NOT_READY", "This paper is not searchable yet.")
+    generation_id = paper.active_generation_id
+    if not terms(data.question):
+        raise Problem(422, "QUERY_INVALID", "Ask a question with specific search terms.")
+    rows = (await session.execute(select(Chunk, Page).join(Page, Chunk.page_id == Page.id).where(
+        Chunk.generation_id == generation_id))).all()
+    ranked = rank_chunks([chunk for chunk, _ in rows], data.question, limit=40)
+    pages_by_chunk = {chunk.id: page for chunk, page in rows}
+    evidence = []
+    total_chars = 0
+    for chunk in ranked:
+        if len(evidence) == 8:
+            break
+        if len(chunk.text) > 4000 or total_chars + len(chunk.text) > 24000:
+            continue
+        total_chars += len(chunk.text)
+        page = pages_by_chunk[chunk.id]
+        evidence.append(Evidence(str(chunk.id), str(paper.id), str(generation_id),
+            page.physical_page, page.printed_label, chunk.start_offset, chunk.end_offset,
+            chunk.text, chunk.content_hash, page.text, page.text_hash))
+    if not evidence:
+        return {"status": "abstained", "message": "No matching text was found in this paper.",
+                "claims": [], "retrieval_mode": "keyword_only", "model": None}
+    try:
+        generated = await provider.answer(data.question, evidence)
+    except ProviderError as exc:
+        raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
+    # Check ownership and active generation again after the external call. Deletion or
+    # reindexing while the model was running must never expose a stale citation.
+    async with request.app.state.sessions() as fresh:
+        current = await owned_paper(fresh, user, paper_id)
+        if current.state != "ready" or current.active_generation_id != generation_id:
+            raise Problem(409, "SOURCE_CHANGED", "The paper changed while answering. Try again.")
+    try:
+        result = resolve_answer(generated, evidence, str(paper.id), str(generation_id))
+    except GroundingError as exc:
+        raise Problem(502, "CITATION_VALIDATION_FAILED", "The model returned an invalid citation.", True) from exc
+    return {**result, "retrieval_mode": "keyword_only", "model": provider.model}
 
 
 @router.get("/jobs/{job_id}")

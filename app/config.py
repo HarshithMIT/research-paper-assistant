@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///.data/research.db"
     data_dir: Path = Path(".data")
     auth_secret: SecretStr = SecretStr("")
+    openai_api_key: SecretStr = SecretStr("")
     allowed_origins: list[str] = ["http://127.0.0.1:8000", "http://localhost:8000",
                                   "http://127.0.0.1:5173", "http://localhost:5173"]
     session_seconds: int = Field(default=28800, gt=0)

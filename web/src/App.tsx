@@ -56,7 +56,7 @@ function Auth({ onLogin }: { onLogin: () => void }) {
       <div className="auth-links"><button type="button" className="text-button" onClick={() => { setMode(mode === 'register' ? 'login' : 'register'); setError(''); setNote(''); }}>{mode === 'register' ? 'Already have an account? Sign in' : 'New here? Create an account'}</button>
       {mode === 'login' && <button type="button" className="text-button" onClick={() => setMode('forgot')}>Forgot password?</button>}
       {(mode === 'forgot' || mode === 'reset') && <button type="button" className="text-button" onClick={() => setMode('login')}>Back to sign in</button>}</div>
-      <p className="privacy-note"><ShieldCheck size={16} />This local edition keeps your files on this computer. No AI provider is connected.</p>
+      <p className="privacy-note"><ShieldCheck size={16} />Original PDFs stay on this computer. Hosted answers require a separate data notice and consent.</p>
     </form></section>
   </main>;
 }
@@ -66,6 +66,8 @@ function Brand() { return <div className="brand"><span className="brand-icon"><B
 type UploadRow = { id: string; file: File; status: 'uploading' | 'done' | 'failed'; detail: string };
 type DialogState = { kind: 'create' | 'rename' | 'delete-library' | 'account' } | { kind: 'edit' | 'delete-paper'; paper: Paper } | null;
 type Passage = { chunk_id: string; physical_page: number; start_offset: number; end_offset: number; excerpt: string; source_hash: string };
+type ProcessingNotice = { version: string; external_inference_enabled: boolean; accepted: boolean; provider: string; generator_model: string; text: string };
+type Answer = { status: 'answered' | 'abstained' | 'needs_clarification'; message: string; retrieval_mode: string; model: string | null; claims: { text: string; supporting_quote: string; citation: { physical_page: number; printed_page_label: string | null; excerpt: string } }[] };
 const statusText: Record<string, string> = { uploaded: 'Waiting for processing', parsing: 'Reading PDF', indexing: 'Indexing', needs_review: 'Needs review', failed: 'Could not process', ready: 'Searchable' };
 
 export default function App() {
@@ -87,6 +89,9 @@ export default function App() {
   const [passages, setPassages] = useState<Passage[]>([]);
   const [searching, setSearching] = useState(false);
   const [detailError, setDetailError] = useState('');
+  const [processingNotice, setProcessingNotice] = useState<ProcessingNotice | null>(null);
+  const [answer, setAnswer] = useState<Answer | null>(null);
+  const [asking, setAsking] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const active = libraries.find(x => x.library_id === selected);
   const uploading = uploads.some(x => x.status === 'uploading');
@@ -95,6 +100,7 @@ export default function App() {
     setStartupError('');
     try {
       const me = await api<User>('/me'); setUser(me);
+      setProcessingNotice(await api<ProcessingNotice>('/processing-notice'));
       const page = await api<Page<Library>>('/libraries?limit=100'); setLibraries(page.items);
       setSelected(old => page.items.some(x => x.library_id === old) ? old : page.items[0]?.library_id ?? '');
     } catch (e) {
@@ -130,7 +136,7 @@ export default function App() {
   }
   function openDialog(value: DialogState) { setModalError(''); setDialog(value); }
   async function openPaper(paper: Paper) {
-    setDetailError(''); setPassages([]);
+    setDetailError(''); setPassages([]); setAnswer(null);
     try { setDetail(await api<Paper>(`/papers/${paper.paper_id}`)); }
     catch (e) { setError(message(e)); }
   }
@@ -144,6 +150,15 @@ export default function App() {
       setPassages(data.items);
       if (!data.items.length) setDetailError('No matching passages in this paper.');
     } catch (e) { setDetailError(message(e)); } finally { setSearching(false); }
+  }
+  async function askPaper(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault(); if (!detail) return;
+    const question = String(new FormData(e.currentTarget).get('question') || '').trim();
+    if (!question) return;
+    setAsking(true); setDetailError(''); setAnswer(null);
+    try {
+      setAnswer(await api<Answer>(`/papers/${detail.paper_id}/answers`, { method: 'POST', body: JSON.stringify({ question }) }));
+    } catch (e) { setDetailError(message(e)); } finally { setAsking(false); }
   }
   async function uploadOne(row: UploadRow, libraryId: string) {
     setUploads(old => old.map(x => x.id === row.id ? { ...x, status: 'uploading', detail: 'Uploading…' } : x));
@@ -208,7 +223,7 @@ export default function App() {
         {active && <button className="primary" disabled={uploading} onClick={() => fileInput.current?.click()}><Upload size={17} /> Add papers</button>}
       </div>
       <input ref={fileInput} type="file" accept="application/pdf,.pdf" multiple hidden onChange={e => void addFiles(e.target.files)} />
-      <div className="privacy-strip"><ShieldCheck size={18} /><p><strong>Your papers stay here.</strong> No external AI provider is connected. Question answering will be available after processing is configured.</p></div>
+      <div className="privacy-strip"><ShieldCheck size={18} /><p><strong>Your original PDFs stay here.</strong> {processingNotice?.external_inference_enabled ? 'Hosted answers can use selected excerpts after you accept the data notice.' : 'No external AI provider is connected. Add an API key to enable hosted answers.'}</p></div>
       {error && <div className="error" role="alert">{error}</div>}{note && <div className="success" role="status">{note}</div>}
       {uploads.length > 0 && <section className="upload-results" aria-label="Upload results" aria-live="polite">{uploads.map(row => <div key={row.id} className={`upload-row ${row.status}`}>
         {row.status === 'done' ? <Check size={17} /> : row.status === 'uploading' ? <LoaderCircle className="spin" size={17} /> : <X size={17} />}<span><strong>{row.file.name}</strong><small>{row.detail}</small></span>
@@ -227,7 +242,15 @@ export default function App() {
       {detail.warnings.length > 0 && <p className="notice">Low text extraction on {detail.warnings.length} page{detail.warnings.length === 1 ? '' : 's'}: {detail.warnings.map(w => w.physical_page).join(', ')}. Tables and complex layouts may be unreliable.</p>}
       {detail.status === 'needs_review' && <div className="review-action"><p>Some pages have little readable text. Review the original PDF before making the extracted passages searchable.</p><button className="secondary" onClick={async () => { try { await api(`/papers/${detail.paper_id}/acknowledge`, { method: 'POST', body: JSON.stringify({ warning_version: detail.warning_version }) }); setDetail(null); await refresh(); setNote('Processing resumed.'); } catch (e) { setDetailError(message(e)); } }}>Acknowledge and continue</button></div>}
       {detail.status === 'failed' && <div className="review-action"><p>Processing failed: {detail.job_error === 'OCR_REQUIRED' ? 'This PDF appears to contain only scanned pages. OCR is not available yet.' : detail.job_error ?? 'Please try again.'}</p>{detail.job_error !== 'OCR_REQUIRED' && detail.latest_job_id && <button className="secondary" onClick={async () => { try { await api(`/papers/${detail.paper_id}/retry`, { method: 'POST', body: JSON.stringify({ failed_job_id: detail.latest_job_id }) }); setDetail(null); await refresh(); setNote('Processing restarted.'); } catch (e) { setDetailError(message(e)); } }}>Retry processing</button>}</div>}
-      {detail.status === 'ready' && <div className="passage-search"><h4>Search extracted passages</h4><p className="muted">Find text in this paper and open its original page. Question answering is coming later.</p><form onSubmit={e => void searchPaper(e)} className="passage-form"><input name="query" aria-label="Search passage text" required maxLength={200} placeholder="Search for a method, result, or limitation" /><button className="secondary" disabled={searching}>{searching ? 'Searching…' : 'Search'}</button></form>{passages.map(item => <article className="passage" key={item.chunk_id}><div><span>Physical page {item.physical_page}</span><a href={`/api/v1/papers/${detail.paper_id}/file#page=${item.physical_page}`} target="_blank" rel="noreferrer">Open PDF page <ExternalLink size={13} /></a></div><p>{item.excerpt}</p></article>)}</div>}
+      {detail.status === 'ready' && <>
+        <div className="passage-search"><h4>Search extracted passages</h4><p className="muted">Find text in this paper and open its original page.</p><form onSubmit={e => void searchPaper(e)} className="passage-form"><input name="query" aria-label="Search passage text" required maxLength={200} placeholder="Search for a method, result, or limitation" /><button className="secondary" disabled={searching}>{searching ? 'Searching…' : 'Search'}</button></form>{passages.map(item => <article className="passage" key={item.chunk_id}><div><span>Physical page {item.physical_page}</span><a href={`/api/v1/papers/${detail.paper_id}/file#page=${item.physical_page}`} target="_blank" rel="noreferrer">Open PDF page <ExternalLink size={13} /></a></div><p>{item.excerpt}</p></article>)}</div>
+        <div className="passage-search"><h4>Ask this paper</h4><p className="muted">Answers are grounded in keyword-matched excerpts. Check the linked PDF page for each claim.</p>
+          {!processingNotice?.external_inference_enabled ? <p className="notice">Hosted answers are not configured yet. See the project README for API key setup.</p>
+            : !processingNotice.accepted ? <div className="notice"><p>{processingNotice.text}</p><button className="secondary" onClick={async () => { try { await api('/processing-notice/accept', { method: 'POST', body: JSON.stringify({ version: processingNotice.version }) }); setProcessingNotice({ ...processingNotice, accepted: true }); } catch (e) { setDetailError(message(e)); } }}>Accept and enable questions</button></div>
+              : <form onSubmit={e => void askPaper(e)} className="passage-form"><input name="question" aria-label="Question for this paper" required minLength={3} maxLength={500} placeholder="What does the paper say about…?" /><button className="secondary" disabled={asking}>{asking ? 'Answering…' : 'Ask'}</button></form>}
+          {answer && <div className="answer-result" role="status">{answer.status === 'answered' ? answer.claims.map((claim, index) => <article className="passage" key={index}><p>{claim.text}</p><div><span>Evidence: “{claim.supporting_quote}”</span><a href={`/api/v1/papers/${detail.paper_id}/file#page=${claim.citation.physical_page}`} target="_blank" rel="noreferrer">Page {claim.citation.physical_page} <ExternalLink size={13} /></a></div></article>) : <p className="notice">{answer.message}</p>}<p className="quiet">{answer.retrieval_mode.replace('_', ' ')} · {answer.model ?? 'No model call'}</p></div>}
+        </div>
+      </>}
       {detailError && <p className="error" role="alert">{detailError}</p>}
       <a className="primary" href={`/api/v1/papers/${detail.paper_id}/file`} target="_blank" rel="noreferrer">Open original PDF <ExternalLink size={16} /></a><div className="dialog-actions"><button className="secondary" onClick={() => openDialog({ kind: 'edit', paper: detail })}><Pencil size={15} /> Edit details</button><button className="danger-text" onClick={() => openDialog({ kind: 'delete-paper', paper: detail })}><Trash2 size={15} /> Delete paper</button></div></div></Modal>}
     {dialog && <Modal close={() => { if (!busy) setDialog(null); }} title={dialog.kind === 'create' ? 'Create a library' : dialog.kind === 'rename' ? 'Rename library' : dialog.kind === 'edit' ? 'Edit paper details' : dialog.kind === 'account' ? 'Delete your account?' : dialog.kind === 'delete-paper' ? 'Delete this paper?' : 'Delete this library?'}>

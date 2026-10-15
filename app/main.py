@@ -14,6 +14,7 @@ from .auth import UserCreate, UserRead, backend, users
 from .config import Settings
 from .db import make_database
 from .errors import Problem, envelope, http_error, validation_error
+from .openai_provider import OpenAIAnswerProvider
 from .security import SecurityMiddleware
 from .storage import LocalStorage
 
@@ -51,6 +52,8 @@ def create_app(settings: Settings | None = None):
                   docs_url=None, redoc_url=None)
     app.state.settings, app.state.engine, app.state.sessions = settings, engine, sessions
     app.state.storage = LocalStorage(settings.data_dir / "objects")
+    key = settings.openai_api_key.get_secret_value()
+    app.state.answer_provider = OpenAIAnswerProvider(key) if key else None
     app.add_middleware(SecurityMiddleware, settings=settings)
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -76,7 +79,8 @@ def create_app(settings: Settings | None = None):
                 await connection.execute(text("SELECT 1"))
         except Exception as exc:
             raise Problem(503, "NOT_READY", "The database is unavailable.", True) from exc
-        return {"status": "ok", "milestone": "foundation", "inference_enabled": False}
+        return {"status": "ok", "milestone": "grounded_answer_baseline",
+                "inference_enabled": app.state.answer_provider is not None}
 
     if (settings.web_dist / "assets").is_dir() and (settings.web_dist / "index.html").is_file():
         app.mount("/assets", StaticFiles(directory=settings.web_dist / "assets"), name="assets")
