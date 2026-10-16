@@ -21,6 +21,7 @@ services:
       RPA_DATABASE_URL: postgresql+asyncpg://research:local-development-only@database/research
       RPA_DATA_DIR: /data
       RPA_AUTH_SECRET: ${RPA_AUTH_SECRET:?Run python scripts/setup.py locally first}
+      RPA_GEMINI_API_KEY: ${RPA_GEMINI_API_KEY:-}
     volumes:
       - object_data:/data
     ports:
@@ -42,6 +43,7 @@ services:
       RPA_DATABASE_URL: postgresql+asyncpg://research:local-development-only@database/research
       RPA_DATA_DIR: /data
       RPA_AUTH_SECRET: ${RPA_AUTH_SECRET:?Run python scripts/setup.py locally first}
+      RPA_GEMINI_API_KEY: ${RPA_GEMINI_API_KEY:-}
     volumes:
       - object_data:/data
     depends_on:

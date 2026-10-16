@@ -1,4 +1,4 @@
-"""Stateless OpenAI Responses adapter. No original PDF or account ID is sent."""
+"""Stateless Gemini adapters. Original PDFs and account IDs are never sent."""
 
 import json
 import math
@@ -7,9 +7,10 @@ import httpx
 
 from .grounding import Evidence, ModelAnswer
 
-GENERATOR_MODEL = "gpt-6-luna"
-EMBEDDING_MODEL = "text-embedding-3-small"
-EMBEDDING_DIMENSIONS = 512
+GENERATOR_MODEL = "gemini-3.5-flash-lite"
+EMBEDDING_MODEL = "gemini-embedding-001"
+EMBEDDING_DIMENSIONS = 768
+API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
 
 ANSWER_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -31,29 +32,26 @@ Return JSON matching the schema. For each independently checkable claim, include
 evidence_id and a short supporting_quote copied exactly from that excerpt. Use at most
 five claims. If evidence is missing, conflicting, or too weak, abstain and explain
 what is missing. If the question is unclear, request clarification. Never invent
-sources, page numbers, quotes, links, or findings. The server builds citations."""
+sources, page numbers, quotes, links, or findings. For status answered, claims must
+be nonempty and message must be an empty string. For abstained or needs_clarification,
+claims must be empty and message must explain why. The server builds citations."""
 
 
 class ProviderError(RuntimeError):
     pass
 
 
-class ProviderQuotaError(ProviderError):
+class ProviderLimitError(ProviderError):
     pass
 
 
 def check_response(response: httpx.Response) -> None:
     if response.status_code == 429:
-        try:
-            error = response.json().get("error", {})
-            if error.get("code") == "credit_balance_exhausted" or error.get("type") == "insufficient_quota":
-                raise ProviderQuotaError("OpenAI project credits are exhausted. Add credits to continue.")
-        except (ValueError, TypeError, AttributeError):
-            pass
+        raise ProviderLimitError("Gemini quota or rate limit reached. Check your project limits before retrying.")
     response.raise_for_status()
 
 
-class OpenAIAnswerProvider:
+class GeminiAnswerProvider:
     def __init__(self, key: str, model: str = GENERATOR_MODEL,
                  transport: httpx.AsyncBaseTransport | None = None):
         self.key = key
@@ -63,36 +61,35 @@ class OpenAIAnswerProvider:
     async def answer(self, question: str, evidence: list[Evidence]) -> ModelAnswer:
         excerpts = [{"evidence_id": x.evidence_id, "text": x.excerpt} for x in evidence]
         body = {
-            "model": self.model,
+            "systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(
+                {"question": question, "evidence": excerpts}, ensure_ascii=False)}]}],
+            "generationConfig": {"responseMimeType": "application/json",
+                                 "responseJsonSchema": ANSWER_SCHEMA,
+                                 "maxOutputTokens": 1600},
             "store": False,
-            "reasoning": {"effort": "low"},
-            "instructions": INSTRUCTIONS,
-            "input": json.dumps({"question": question, "evidence": excerpts}, ensure_ascii=False),
-            "max_output_tokens": 1600,
-            "text": {"format": {"type": "json_schema", "name": "grounded_answer",
-                                "strict": True, "schema": ANSWER_SCHEMA}},
         }
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(45, connect=10),
                                          transport=self.transport) as client:
-                response = await client.post("https://api.openai.com/v1/responses", json=body,
-                    headers={"Authorization": f"Bearer {self.key}"})
+                response = await client.post(f"{API_BASE}{self.model}:generateContent", json=body,
+                    headers={"x-goog-api-key": self.key})
                 check_response(response)
                 payload = response.json()
-            if payload.get("status") != "completed":
+            candidates = payload["candidates"]
+            if len(candidates) != 1 or candidates[0].get("finishReason") != "STOP":
                 raise ProviderError("The model did not complete its response")
-            texts = [part["text"] for output in payload.get("output", [])
-                     if output.get("type") == "message"
-                     for part in output.get("content", []) if part.get("type") == "output_text"]
+            parts = candidates[0]["content"]["parts"]
+            texts = [part["text"] for part in parts if "text" in part]
             if len(texts) != 1:
                 raise ProviderError("The model returned no single structured answer")
             return ModelAnswer.model_validate_json(texts[0])
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            # Never log provider request or response bodies, which contain private text.
+            # Never log private prompts or provider response bodies.
             raise ProviderError("The answer provider is temporarily unavailable") from exc
 
 
-class OpenAIEmbeddingProvider:
+class GeminiEmbeddingProvider:
     def __init__(self, key: str, model: str = EMBEDDING_MODEL,
                  dimensions: int = EMBEDDING_DIMENSIONS,
                  transport: httpx.AsyncBaseTransport | None = None):
@@ -101,25 +98,29 @@ class OpenAIEmbeddingProvider:
         self.dimensions = dimensions
         self.transport = transport
 
-    async def embed(self, texts: list[str]) -> list[list[float]]:
-        if not texts or len(texts) > 16 or any(not value.strip() or
-                len(value.encode("utf-8")) > 6000 for value in texts):
+    async def embed(self, texts: list[str],
+                    task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
+        if (task_type not in {"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"} or
+                not texts or len(texts) > 16 or any(
+                    not value.strip() or len(value.encode("utf-8")) > 6000 for value in texts)):
             raise ProviderError("The embedding input is outside the supported size limit")
+        requests = [{"model": f"models/{self.model}",
+                     "content": {"parts": [{"text": value}]},
+                     "taskType": task_type,
+                     "outputDimensionality": self.dimensions} for value in texts]
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10),
                                          transport=self.transport) as client:
-                response = await client.post("https://api.openai.com/v1/embeddings",
-                    json={"model": self.model, "input": texts, "dimensions": self.dimensions,
-                          "encoding_format": "float"},
-                    headers={"Authorization": f"Bearer {self.key}"})
+                response = await client.post(f"{API_BASE}{self.model}:batchEmbedContents",
+                    json={"requests": requests}, headers={"x-goog-api-key": self.key})
                 check_response(response)
                 payload = response.json()
-            rows = payload["data"]
-            if len(rows) != len(texts) or {row["index"] for row in rows} != set(range(len(texts))):
-                raise ValueError("Invalid embedding indices")
+            rows = payload["embeddings"]
+            if len(rows) != len(texts):
+                raise ValueError("Incomplete embedding response")
             result = []
-            for row in sorted(rows, key=lambda item: item["index"]):
-                values = row["embedding"]
+            for row in rows:
+                values = row["values"]
                 if len(values) != self.dimensions or any(
                     not isinstance(value, (float, int)) or not math.isfinite(value)
                     for value in values
@@ -131,5 +132,5 @@ class OpenAIEmbeddingProvider:
                 result.append([value / magnitude for value in values])
             return result
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            # Never include provider bodies or input text in logs or client errors.
+            # Never log private passages or provider response bodies.
             raise ProviderError("The embedding provider is temporarily unavailable") from exc

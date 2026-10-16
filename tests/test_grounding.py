@@ -6,10 +6,10 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from app.gemini_provider import GeminiAnswerProvider
 from app.grounding import Evidence, GroundingError, ModelAnswer, resolve_answer
 from app.ingestion import run_once
-from app.models import AnswerFeedback, AnswerRecord
-from app.openai_provider import OpenAIAnswerProvider
+from app.models import AnswerFeedback, AnswerRecord, User
 from tests.conftest import library, mutate, register, upload
 
 
@@ -61,20 +61,22 @@ async def test_provider_request_is_stateless_and_minimal():
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(200, json={"status": "completed", "output": [{"type": "message",
-            "content": [{"type": "output_text", "text": json.dumps({"status": "abstained",
-                "claims": [], "message": "Evidence is insufficient."})}]}]})
+        return httpx.Response(200, json={"candidates": [{"finishReason": "STOP",
+            "content": {"parts": [{"text": json.dumps({"status": "abstained",
+                "claims": [], "message": "Evidence is insufficient."})}]}}]})
 
-    provider = OpenAIAnswerProvider("synthetic-test-key", transport=httpx.MockTransport(respond))
+    provider = GeminiAnswerProvider("synthetic-test-key", transport=httpx.MockTransport(respond))
     result = await provider.answer("What was found?", [evidence()])
     assert result.status == "abstained"
     assert len(requests) == 1
     body = json.loads(requests[0].content)
     assert body["store"] is False
-    assert body["model"] == "gpt-6-luna"
-    assert body["text"]["format"]["strict"] is True
-    assert "paper-1" not in body["input"] and "gen-1" not in body["input"]
-    assert "Methods show" in body["input"]
+    assert requests[0].url.path.endswith("/gemini-3.5-flash-lite:generateContent")
+    assert body["generationConfig"]["responseMimeType"] == "application/json"
+    assert body["generationConfig"]["responseJsonSchema"]["additionalProperties"] is False
+    prompt = body["contents"][0]["parts"][0]["text"]
+    assert "paper-1" not in prompt and "gen-1" not in prompt
+    assert "Methods show" in prompt
 
 
 async def test_answer_requires_notice_and_rechecks_source(client, text_pdf):
@@ -101,6 +103,10 @@ async def test_answer_requires_notice_and_rechecks_source(client, text_pdf):
 
     fake = FakeProvider()
     app.state.answer_provider = fake
+    async with app.state.sessions() as session:
+        account = await session.scalar(select(User).where(User.email == "answer@example.org"))
+        account.notice_version = "openai-text-embeddings-2026-10-16"
+        await session.commit()
     required = await mutate(http, "POST", f"/papers/{paper_id}/answers", json=question)
     assert required.status_code == 409 and required.json()["error"]["code"] == "NOTICE_REQUIRED"
     notice = (await http.get("/api/v1/processing-notice")).json()

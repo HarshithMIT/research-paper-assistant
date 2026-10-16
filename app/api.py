@@ -25,6 +25,13 @@ from .auth import current_user
 from .db import get_session
 from .errors import Problem
 from .export import answer_markdown
+from .gemini_provider import (
+    EMBEDDING_DIMENSIONS,
+    EMBEDDING_MODEL,
+    GENERATOR_MODEL,
+    ProviderError,
+    ProviderLimitError,
+)
 from .grounding import Evidence, GroundingError, resolve_answer
 from .models import (
     AccessToken,
@@ -44,7 +51,6 @@ from .models import (
     User,
     now,
 )
-from .openai_provider import EMBEDDING_MODEL, GENERATOR_MODEL, ProviderError, ProviderQuotaError
 from .pdf import validate_pdf
 from .privacy import PROVIDER_NOTICE_VERSION
 from .retrieval import rank_chunks, rank_hybrid, terms
@@ -181,9 +187,9 @@ async def notice(request: Request, user=Depends(current_user)):
     enabled = request.app.state.answer_provider is not None
     return {"version": PROVIDER_NOTICE_VERSION, "external_inference_enabled": enabled,
         "accepted": user.notice_version == PROVIDER_NOTICE_VERSION,
-        "provider": "OpenAI", "generator_model": GENERATOR_MODEL,
-        "planned_embedding_model": EMBEDDING_MODEL,
-        "text": "When you explicitly build a semantic index, extracted passages from that paper are sent to OpenAI for embeddings. Once an index is ready, your question is also sent for an embedding when you ask that paper, then your question and up to eight selected PDF excerpts are sent for an answer. The original PDF and your account identifier are not sent. OpenAI says API data is not used to train models by default; abuse-monitoring logs may be retained for up to 30 days. Answer responses are requested with storage disabled."}
+        "provider": "Google Gemini", "generator_model": GENERATOR_MODEL,
+        "embedding_model": EMBEDDING_MODEL,
+        "text": "When you explicitly build a semantic index, extracted passages from that paper are sent to Google's Gemini API for embeddings. Once an index is ready, your question is also sent for an embedding when you ask that paper, then your question and up to eight selected PDF excerpts are sent for an answer. The original PDF and your account identifier are not sent. Under Google's unpaid Gemini API terms, submitted content and responses may be used to improve products and may be reviewed by humans. Under paid API terms, Google says prompts and responses are not used to improve its products. Check your API project's tier before submitting sensitive papers. Generation requests disable project logging with store=false."}
 
 
 @router.post("/processing-notice/accept")
@@ -377,13 +383,13 @@ async def semantic_index_status(paper_id: uuid.UUID, request: Request,
     index = await session.scalar(select(EmbeddingIndex).where(
         EmbeddingIndex.generation_id == paper.active_generation_id,
         EmbeddingIndex.model_id == (provider.model if provider else EMBEDDING_MODEL),
-        EmbeddingIndex.dimensions == (provider.dimensions if provider else 512))) if paper.active_generation_id else None
+        EmbeddingIndex.dimensions == (provider.dimensions if provider else EMBEDDING_DIMENSIONS))) if paper.active_generation_id else None
     job = await session.get(Job, index.job_id) if index else None
     return {"state": index.state if index else "not_built",
             "job_id": str(index.job_id) if index else None,
             "error": job.error_code if job else None,
             "model": index.model_id if index else (provider.model if provider else EMBEDDING_MODEL),
-            "dimensions": index.dimensions if index else (provider.dimensions if provider else 512)}
+            "dimensions": index.dimensions if index else (provider.dimensions if provider else EMBEDDING_DIMENSIONS)}
 
 
 @router.post("/papers/{paper_id}/semantic-index", status_code=202)
@@ -453,15 +459,16 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
         EmbeddingIndex.state == "ready")) if embedding_provider is not None else None
     if index:
         try:
-            query_vector = (await embedding_provider.embed([data.question]))[0]
+            query_vector = (await embedding_provider.embed(
+                [data.question], task_type="RETRIEVAL_QUERY"))[0]
             vector_rows = (await session.execute(select(EmbeddingVector).where(
                 EmbeddingVector.index_id == index.id))).scalars().all()
             vectors = {row.chunk_id: unpack_vector(row.vector, index.dimensions)
                        for row in vector_rows}
             ranked = rank_hybrid(chunks, data.question, vectors, query_vector, limit=40)
             retrieval_mode = "hybrid"
-        except ProviderQuotaError as exc:
-            raise Problem(503, "PROVIDER_QUOTA_EXHAUSTED", str(exc)) from exc
+        except ProviderLimitError as exc:
+            raise Problem(503, "PROVIDER_LIMIT_REACHED", str(exc)) from exc
         except ProviderError as exc:
             raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
     else:
@@ -484,8 +491,8 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
                 "claims": [], "retrieval_mode": retrieval_mode, "model": None}
     try:
         generated = await provider.answer(data.question, evidence)
-    except ProviderQuotaError as exc:
-        raise Problem(503, "PROVIDER_QUOTA_EXHAUSTED", str(exc)) from exc
+    except ProviderLimitError as exc:
+        raise Problem(503, "PROVIDER_LIMIT_REACHED", str(exc)) from exc
     except ProviderError as exc:
         raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
     try:

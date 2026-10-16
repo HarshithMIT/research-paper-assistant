@@ -14,7 +14,7 @@ from .auth import UserCreate, UserRead, backend, users
 from .config import Settings
 from .db import make_database
 from .errors import Problem, envelope, http_error, validation_error
-from .openai_provider import OpenAIAnswerProvider, OpenAIEmbeddingProvider
+from .gemini_provider import GeminiAnswerProvider, GeminiEmbeddingProvider
 from .security import SecurityMiddleware
 from .storage import LocalStorage
 
@@ -52,9 +52,9 @@ def create_app(settings: Settings | None = None):
                   docs_url=None, redoc_url=None)
     app.state.settings, app.state.engine, app.state.sessions = settings, engine, sessions
     app.state.storage = LocalStorage(settings.data_dir / "objects")
-    key = settings.openai_api_key.get_secret_value()
-    app.state.answer_provider = OpenAIAnswerProvider(key) if key else None
-    app.state.embedding_provider = OpenAIEmbeddingProvider(key) if key else None
+    key = settings.gemini_api_key.get_secret_value()
+    app.state.answer_provider = GeminiAnswerProvider(key) if key else None
+    app.state.embedding_provider = GeminiEmbeddingProvider(key) if key else None
     app.add_middleware(SecurityMiddleware, settings=settings)
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -81,6 +81,7 @@ def create_app(settings: Settings | None = None):
         except Exception as exc:
             raise Problem(503, "NOT_READY", "The database is unavailable.", True) from exc
         return {"status": "ok", "milestone": "hybrid_retrieval",
+                "provider": "gemini" if app.state.answer_provider is not None else None,
                 "inference_enabled": app.state.answer_provider is not None,
                 "embedding_enabled": app.state.embedding_provider is not None}
 

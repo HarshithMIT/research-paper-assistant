@@ -1,15 +1,16 @@
 import asyncio
 import json
 import math
+import uuid
 
 import httpx
 import pytest
 from sqlalchemy import select
 
+from app.gemini_provider import GeminiEmbeddingProvider, ProviderError, ProviderLimitError
 from app.grounding import ModelAnswer
 from app.ingestion import run_once
-from app.models import EmbeddingIndex, EmbeddingVector
-from app.openai_provider import OpenAIEmbeddingProvider, ProviderError, ProviderQuotaError
+from app.models import EmbeddingIndex, EmbeddingVector, Job, Paper
 from app.retrieval import rank_hybrid
 from app.vector_index import unpack_vector
 from tests.conftest import library, mutate, register, upload
@@ -20,26 +21,24 @@ async def test_embedding_request_is_minimal_and_validated():
 
     def respond(request):
         requests.append(json.loads(request.content))
-        return httpx.Response(200, json={"data": [
-            {"index": 1, "embedding": [0.0, 3.0]},
-            {"index": 0, "embedding": [4.0, 0.0]},
-        ]})
+        return httpx.Response(200, json={"embeddings": [
+            {"values": [4.0, 0.0]}, {"values": [0.0, 3.0]}]})
 
-    provider = OpenAIEmbeddingProvider("synthetic-key", dimensions=2,
+    provider = GeminiEmbeddingProvider("synthetic-key", dimensions=2,
                                       transport=httpx.MockTransport(respond))
     result = await provider.embed(["first excerpt", "second excerpt"])
     assert result == [[1.0, 0.0], [0.0, 1.0]]
-    assert requests[0] == {"model": "text-embedding-3-small",
-                            "input": ["first excerpt", "second excerpt"],
-                            "dimensions": 2, "encoding_format": "float"}
+    assert requests[0]["requests"] == [
+        {"model": "models/gemini-embedding-001", "content": {"parts": [{"text": text}]},
+         "taskType": "RETRIEVAL_DOCUMENT", "outputDimensionality": 2}
+        for text in ["first excerpt", "second excerpt"]]
     with pytest.raises(ProviderError):
         await provider.embed(["x" * 6001])
 
-    quota = OpenAIEmbeddingProvider("synthetic-key", dimensions=2,
+    quota = GeminiEmbeddingProvider("synthetic-key", dimensions=2,
         transport=httpx.MockTransport(lambda _: httpx.Response(429,
-            json={"error": {"type": "insufficient_quota",
-                            "code": "credit_balance_exhausted"}})))
-    with pytest.raises(ProviderQuotaError):
+            json={"error": {"status": "RESOURCE_EXHAUSTED", "code": 429}})))
+    with pytest.raises(ProviderLimitError):
         await quota.embed(["synthetic excerpt"])
 
 
@@ -56,11 +55,11 @@ async def test_index_requires_consent_then_enables_hybrid_answers(client, text_p
         calls = []
         fail_next = True
 
-        async def embed(self, texts):
-            self.calls.append(texts)
+        async def embed(self, texts, task_type="RETRIEVAL_DOCUMENT"):
+            self.calls.append((texts, task_type))
             if self.fail_next:
                 self.fail_next = False
-                raise ProviderQuotaError("Synthetic quota outage")
+                raise ProviderLimitError("Synthetic quota outage")
             return [[1.0, 0.0] if "samples" in item.lower() or
                     "limits" in item.lower() else [0.0, 1.0] for item in texts]
 
@@ -91,7 +90,7 @@ async def test_index_requires_consent_then_enables_hybrid_answers(client, text_p
     assert await run_once(app)
     failed = (await http.get(f"/api/v1/papers/{paper_id}/semantic-index")).json()
     assert failed["state"] == "failed"
-    assert failed["error"] == "PROVIDER_QUOTA_EXHAUSTED"
+    assert failed["error"] == "PROVIDER_LIMIT_REACHED"
     assert (await http.get(f"/api/v1/papers/{paper_id}/passages?query=samples")).status_code == 200
     retry = await mutate(http, "POST", f"/papers/{paper_id}/semantic-index")
     assert retry.status_code == 202 and retry.json()["job_id"] == requested.json()["job_id"]
@@ -110,7 +109,7 @@ async def test_index_requires_consent_then_enables_hybrid_answers(client, text_p
     assert response.status_code == 200, response.text
     assert response.json()["retrieval_mode"] == "hybrid"
     assert len(fake_embedding.calls) == 3
-    assert fake_embedding.calls[-1] == ["What limits broad conclusions?"]
+    assert fake_embedding.calls[-1] == (["What limits broad conclusions?"], "RETRIEVAL_QUERY")
     await mutate(http, "DELETE", f"/papers/{paper_id}")
     async with app.state.sessions() as session:
         assert not list(await session.scalars(select(EmbeddingVector)))
@@ -143,7 +142,7 @@ async def test_delete_during_embedding_cannot_publish_vectors(client, text_pdf):
         model = "race-embedding"
         dimensions = 2
 
-        async def embed(self, texts):
+        async def embed(self, texts, task_type="RETRIEVAL_DOCUMENT"):
             started.set()
             await release.wait()
             return [[1.0, 0.0] for _ in texts]
@@ -161,3 +160,41 @@ async def test_delete_during_embedding_cannot_publish_vectors(client, text_pdf):
     async with app.state.sessions() as session:
         assert not list(await session.scalars(select(EmbeddingIndex)))
         assert not list(await session.scalars(select(EmbeddingVector)))
+
+
+async def test_old_provider_job_cannot_send_passages_to_gemini(client, text_pdf):
+    http, app = client
+    await register(http, "provider-switch@example.org")
+    paper_id = (await upload(http, await library(http), text_pdf)).json()["paper_id"]
+    await run_once(app)
+
+    class CountingEmbeddingProvider:
+        model = "gemini-embedding-001"
+        dimensions = 768
+        calls = 0
+
+        async def embed(self, texts, task_type="RETRIEVAL_DOCUMENT"):
+            self.calls += 1
+            return [[1.0] + [0.0] * 767 for _ in texts]
+
+    provider = CountingEmbeddingProvider()
+    app.state.embedding_provider = provider
+    notice = (await http.get("/api/v1/processing-notice")).json()
+    assert (await mutate(http, "POST", "/processing-notice/accept",
+                  json={"version": notice["version"]})).status_code == 200
+    async with app.state.sessions() as session:
+        paper = await session.get(Paper, uuid.UUID(paper_id))
+        job = Job(owner_id=paper.owner_id, paper_id=paper.id, kind="embed",
+                  state="queued", stage="embedding")
+        session.add(job)
+        await session.flush()
+        session.add(EmbeddingIndex(paper_id=paper.id,
+            generation_id=paper.active_generation_id, job_id=job.id,
+            model_id="text-embedding-3-small", dimensions=512, state="building"))
+        await session.commit()
+    assert await run_once(app)
+    assert provider.calls == 0
+    async with app.state.sessions() as session:
+        old = await session.get(Job, job.id)
+        assert old.state == "failed" and old.error_code == "INDEX_MODEL_OR_NOTICE_CHANGED"
+    assert (await http.get(f"/api/v1/papers/{paper_id}/semantic-index")).json()["state"] == "not_built"

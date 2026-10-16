@@ -8,8 +8,8 @@ from datetime import timedelta
 
 from sqlalchemy import and_, delete, func, or_, select, update
 
+from .gemini_provider import ProviderError, ProviderLimitError
 from .models import Chunk, EmbeddingIndex, EmbeddingVector, Generation, Job, Page, Paper, User, now
-from .openai_provider import ProviderError, ProviderQuotaError
 from .privacy import PROVIDER_NOTICE_VERSION
 from .vector_index import pack_vector
 
@@ -206,8 +206,9 @@ async def process_embedding_job(app, job_id):
         index = await session.scalar(select(EmbeddingIndex).where(EmbeddingIndex.job_id == job_id))
         if (not paper or paper.deleted_at is not None or not user or not user.is_active or
                 user.notice_version != PROVIDER_NOTICE_VERSION or not index or
+                index.model_id != provider.model or index.dimensions != provider.dimensions or
                 paper.active_generation_id != index.generation_id or paper.state != "ready"):
-            await fail_job(app, job_id, "SOURCE_CHANGED_OR_NOTICE_REQUIRED")
+            await fail_job(app, job_id, "INDEX_MODEL_OR_NOTICE_CHANGED")
             return
         chunks = list(await session.scalars(select(Chunk).where(
             Chunk.generation_id == index.generation_id).order_by(
@@ -228,9 +229,10 @@ async def process_embedding_job(app, job_id):
             user = await session.get(User, job.owner_id) if job else None
             if (not job or job.state != "processing" or job.attempt != attempt or
                     not paper or paper.deleted_at is not None or paper.state != "ready" or
+                    index.model_id != provider.model or index.dimensions != provider.dimensions or
                     paper.active_generation_id != index.generation_id or not user or
                     not user.is_active or user.notice_version != PROVIDER_NOTICE_VERSION):
-                await fail_job(app, job_id, "SOURCE_CHANGED_OR_NOTICE_REQUIRED")
+                await fail_job(app, job_id, "INDEX_MODEL_OR_NOTICE_CHANGED")
                 return
             job.lease_expires_at = now() + timedelta(minutes=3)
             job.updated_at = now()
@@ -289,7 +291,7 @@ async def run_once(app):
         else:
             await fail_job(app, job_id, "UNKNOWN_JOB_KIND")
     except Exception as exc:
-        code = ("PROVIDER_QUOTA_EXHAUSTED" if isinstance(exc, ProviderQuotaError)
+        code = ("PROVIDER_LIMIT_REACHED" if isinstance(exc, ProviderLimitError)
                 else "EMBEDDING_FAILED" if kind == "embed" else "INGESTION_FAILED")
         await fail_job(app, job_id, code)
     return True
