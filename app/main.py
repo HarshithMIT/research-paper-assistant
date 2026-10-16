@@ -14,7 +14,7 @@ from .auth import UserCreate, UserRead, backend, users
 from .config import Settings
 from .db import make_database
 from .errors import Problem, envelope, http_error, validation_error
-from .openai_provider import OpenAIAnswerProvider
+from .openai_provider import OpenAIAnswerProvider, OpenAIEmbeddingProvider
 from .security import SecurityMiddleware
 from .storage import LocalStorage
 
@@ -39,7 +39,7 @@ def create_app(settings: Settings | None = None):
     async def lifespan(app):
         async with engine.connect() as connection:
             revision = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-            if revision != "0003":
+            if revision != "0004":
                 raise RuntimeError("Database migration required. Run: python scripts/setup.py")
         cleanup = asyncio.create_task(cleanup_loop(app))
         yield
@@ -54,6 +54,7 @@ def create_app(settings: Settings | None = None):
     app.state.storage = LocalStorage(settings.data_dir / "objects")
     key = settings.openai_api_key.get_secret_value()
     app.state.answer_provider = OpenAIAnswerProvider(key) if key else None
+    app.state.embedding_provider = OpenAIEmbeddingProvider(key) if key else None
     app.add_middleware(SecurityMiddleware, settings=settings)
     app.add_exception_handler(HTTPException, http_error)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -79,8 +80,9 @@ def create_app(settings: Settings | None = None):
                 await connection.execute(text("SELECT 1"))
         except Exception as exc:
             raise Problem(503, "NOT_READY", "The database is unavailable.", True) from exc
-        return {"status": "ok", "milestone": "grounded_answer_baseline",
-                "inference_enabled": app.state.answer_provider is not None}
+        return {"status": "ok", "milestone": "hybrid_retrieval",
+                "inference_enabled": app.state.answer_provider is not None,
+                "embedding_enabled": app.state.embedding_provider is not None}
 
     if (settings.web_dist / "assets").is_dir() and (settings.web_dist / "index.html").is_file():
         app.mount("/assets", StaticFiles(directory=settings.web_dist / "assets"), name="assets")

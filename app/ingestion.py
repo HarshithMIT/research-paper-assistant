@@ -6,9 +6,12 @@ import subprocess
 import sys
 from datetime import timedelta
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 
-from .models import Chunk, Generation, Job, Page, Paper, now
+from .models import Chunk, EmbeddingIndex, EmbeddingVector, Generation, Job, Page, Paper, User, now
+from .openai_provider import ProviderError, ProviderQuotaError
+from .privacy import PROVIDER_NOTICE_VERSION
+from .vector_index import pack_vector
 
 PARSER_VERSION = "pypdf-extract-v1"
 CHUNKER_VERSION = "page-words-v1"
@@ -58,11 +61,12 @@ def quality(pages: list[dict]):
 async def claim_job(app):
     async with app.state.sessions() as session:
         expired = and_(Job.state == "processing", Job.lease_expires_at < now())
-        ids = list(await session.scalars(select(Job.id).where(or_(Job.state == "queued", expired))
-                                        .order_by(Job.updated_at).limit(10)))
-        for job_id in ids:
+        ids = list((await session.execute(select(Job.id, Job.kind).where(
+            or_(Job.state == "queued", expired)).order_by(Job.updated_at).limit(10))).all())
+        for job_id, kind in ids:
             result = await session.execute(update(Job).where(Job.id == job_id,
-                or_(Job.state == "queued", expired)).values(state="processing", stage="parsing",
+                or_(Job.state == "queued", expired)).values(state="processing",
+                stage="embedding" if kind == "embed" else "parsing",
                 attempt=Job.attempt + 1, lease_expires_at=now() + timedelta(minutes=3),
                 updated_at=now()))
             if result.rowcount == 1:
@@ -79,7 +83,13 @@ async def fail_job(app, job_id, code):
             return
         paper = await session.get(Paper, job.paper_id)
         if paper and paper.deleted_at is None:
-            paper.state = "failed"
+            if job.kind == "ingest":
+                paper.state = "failed"
+            elif job.kind == "embed":
+                index = await session.scalar(select(EmbeddingIndex).where(
+                    EmbeddingIndex.job_id == job_id))
+                if index:
+                    index.state = "failed"
             job.state = "failed"
             job.error_code = code
             job.lease_expires_at = None
@@ -182,12 +192,104 @@ async def process_job(app, job_id):
         await session.commit()
 
 
+async def process_embedding_job(app, job_id):
+    provider = app.state.embedding_provider
+    if provider is None:
+        await fail_job(app, job_id, "INFERENCE_NOT_CONFIGURED")
+        return
+    async with app.state.sessions() as session:
+        job = await session.get(Job, job_id)
+        if not job or job.kind != "embed" or job.state != "processing":
+            return
+        paper = await session.get(Paper, job.paper_id)
+        user = await session.get(User, job.owner_id)
+        index = await session.scalar(select(EmbeddingIndex).where(EmbeddingIndex.job_id == job_id))
+        if (not paper or paper.deleted_at is not None or not user or not user.is_active or
+                user.notice_version != PROVIDER_NOTICE_VERSION or not index or
+                paper.active_generation_id != index.generation_id or paper.state != "ready"):
+            await fail_job(app, job_id, "SOURCE_CHANGED_OR_NOTICE_REQUIRED")
+            return
+        chunks = list(await session.scalars(select(Chunk).where(
+            Chunk.generation_id == index.generation_id).order_by(
+            Chunk.physical_page, Chunk.start_offset)))
+        indexed = set(await session.scalars(select(EmbeddingVector.chunk_id).where(
+            EmbeddingVector.index_id == index.id)))
+        attempt = job.attempt
+    if not chunks or any(len(chunk.text.encode("utf-8")) > 6000 for chunk in chunks):
+        await fail_job(app, job_id, "EMBEDDING_INPUT_INVALID")
+        return
+    remaining = [chunk for chunk in chunks if chunk.id not in indexed]
+    for start in range(0, len(remaining), 16):
+        batch = remaining[start:start + 16]
+        # Consent and source are checked immediately before each external call.
+        async with app.state.sessions() as session:
+            job = await session.get(Job, job_id)
+            paper = await session.get(Paper, job.paper_id) if job else None
+            user = await session.get(User, job.owner_id) if job else None
+            if (not job or job.state != "processing" or job.attempt != attempt or
+                    not paper or paper.deleted_at is not None or paper.state != "ready" or
+                    paper.active_generation_id != index.generation_id or not user or
+                    not user.is_active or user.notice_version != PROVIDER_NOTICE_VERSION):
+                await fail_job(app, job_id, "SOURCE_CHANGED_OR_NOTICE_REQUIRED")
+                return
+            job.lease_expires_at = now() + timedelta(minutes=3)
+            job.updated_at = now()
+            await session.commit()
+        vectors = await provider.embed([chunk.text for chunk in batch])
+        async with app.state.sessions() as session:
+            job = await session.get(Job, job_id)
+            paper = await session.get(Paper, job.paper_id) if job else None
+            user = await session.get(User, job.owner_id) if job else None
+            if (not job or job.state != "processing" or job.attempt != attempt or
+                    not paper or paper.deleted_at is not None or
+                    paper.active_generation_id != index.generation_id or not user or
+                    user.notice_version != PROVIDER_NOTICE_VERSION):
+                return
+            if len(vectors) != len(batch):
+                raise ProviderError("The embedding provider returned incomplete results")
+            for chunk, vector in zip(batch, vectors, strict=True):
+                session.add(EmbeddingVector(index_id=index.id, chunk_id=chunk.id,
+                                            vector=pack_vector(vector, index.dimensions)))
+            job.progress = min(99, int(100 * (len(indexed) + start + len(batch)) / len(chunks)))
+            job.updated_at = now()
+            await session.commit()
+    async with app.state.sessions() as session:
+        job = await session.get(Job, job_id)
+        paper = await session.get(Paper, job.paper_id) if job else None
+        index = await session.get(EmbeddingIndex, index.id)
+        count = await session.scalar(select(func.count(EmbeddingVector.chunk_id)).where(
+            EmbeddingVector.index_id == index.id)) if index else 0
+        if (not job or job.state != "processing" or job.attempt != attempt or
+                not paper or paper.deleted_at is not None or
+                paper.active_generation_id != index.generation_id or count != len(chunks)):
+            return
+        index.state = "ready"
+        index.ready_at = now()
+        job.state = "completed"
+        job.stage = "ready"
+        job.progress = 100
+        job.error_code = None
+        job.lease_expires_at = None
+        job.updated_at = now()
+        await session.commit()
+
+
 async def run_once(app):
     job_id = await claim_job(app)
     if not job_id:
         return False
+    kind = None
     try:
-        await process_job(app, job_id)
-    except Exception:
-        await fail_job(app, job_id, "INGESTION_FAILED")
+        async with app.state.sessions() as session:
+            kind = await session.scalar(select(Job.kind).where(Job.id == job_id))
+        if kind == "embed":
+            await process_embedding_job(app, job_id)
+        elif kind == "ingest":
+            await process_job(app, job_id)
+        else:
+            await fail_job(app, job_id, "UNKNOWN_JOB_KIND")
+    except Exception as exc:
+        code = ("PROVIDER_QUOTA_EXHAUSTED" if isinstance(exc, ProviderQuotaError)
+                else "EMBEDDING_FAILED" if kind == "embed" else "INGESTION_FAILED")
+        await fail_job(app, job_id, code)
     return True

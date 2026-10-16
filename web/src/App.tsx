@@ -67,6 +67,7 @@ type UploadRow = { id: string; file: File; status: 'uploading' | 'done' | 'faile
 type DialogState = { kind: 'create' | 'rename' | 'delete-library' | 'account' } | { kind: 'edit' | 'delete-paper'; paper: Paper } | null;
 type Passage = { chunk_id: string; physical_page: number; start_offset: number; end_offset: number; excerpt: string; source_hash: string };
 type ProcessingNotice = { version: string; external_inference_enabled: boolean; accepted: boolean; provider: string; generator_model: string; text: string };
+type SemanticIndex = { state: 'not_built' | 'building' | 'ready' | 'failed'; job_id: string | null; error: string | null; model: string; dimensions: number };
 type Answer = { answer_id?: string; question?: string; created_at?: string; stale?: boolean; status: 'answered' | 'abstained' | 'needs_clarification'; message: string; retrieval_mode: string; model: string | null; claims: { text: string; supporting_quote: string; citation: { physical_page: number; printed_page_label: string | null; excerpt: string } }[] };
 const statusText: Record<string, string> = { uploaded: 'Waiting for processing', parsing: 'Reading PDF', indexing: 'Indexing', needs_review: 'Needs review', failed: 'Could not process', ready: 'Searchable' };
 
@@ -90,6 +91,8 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [detailError, setDetailError] = useState('');
   const [processingNotice, setProcessingNotice] = useState<ProcessingNotice | null>(null);
+  const [semanticIndex, setSemanticIndex] = useState<SemanticIndex | null>(null);
+  const [indexing, setIndexing] = useState(false);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [answerHistory, setAnswerHistory] = useState<Answer[]>([]);
   const [feedbackMessage, setFeedbackMessage] = useState('');
@@ -129,6 +132,13 @@ export default function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [selected, papers]);
+  useEffect(() => {
+    if (!detail || semanticIndex?.state !== 'building') return;
+    const timer = window.setInterval(() => {
+      api<SemanticIndex>(`/papers/${detail.paper_id}/semantic-index`).then(setSemanticIndex).catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [detail, semanticIndex?.state]);
 
   async function refresh() {
     await initialize();
@@ -139,16 +149,27 @@ export default function App() {
   }
   function openDialog(value: DialogState) { setModalError(''); setDialog(value); }
   async function openPaper(paper: Paper) {
-    setDetailError(''); setPassages([]); setAnswer(null); setAnswerHistory([]); setFeedbackMessage('');
+    setDetailError(''); setPassages([]); setAnswer(null); setAnswerHistory([]); setFeedbackMessage(''); setSemanticIndex(null);
     try {
       const current = await api<Paper>(`/papers/${paper.paper_id}`);
       setDetail(current);
       if (current.status === 'ready') {
-        const history = await api<{ items: Answer[] }>(`/papers/${paper.paper_id}/answers?limit=20`);
+        const [history, index] = await Promise.all([
+          api<{ items: Answer[] }>(`/papers/${paper.paper_id}/answers?limit=20`),
+          api<SemanticIndex>(`/papers/${paper.paper_id}/semantic-index`),
+        ]);
         setAnswerHistory(history.items);
+        setSemanticIndex(index);
       }
     }
     catch (e) { setError(message(e)); }
+  }
+  async function buildIndex() {
+    if (!detail) return;
+    setIndexing(true); setDetailError('');
+    try {
+      setSemanticIndex(await api<SemanticIndex>(`/papers/${detail.paper_id}/semantic-index`, { method: 'POST' }));
+    } catch (e) { setDetailError(message(e)); } finally { setIndexing(false); }
   }
   async function searchPaper(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); if (!detail) return;
@@ -266,10 +287,10 @@ export default function App() {
       {detail.status === 'failed' && <div className="review-action"><p>Processing failed: {detail.job_error === 'OCR_REQUIRED' ? 'This PDF appears to contain only scanned pages. OCR is not available yet.' : detail.job_error ?? 'Please try again.'}</p>{detail.job_error !== 'OCR_REQUIRED' && detail.latest_job_id && <button className="secondary" onClick={async () => { try { await api(`/papers/${detail.paper_id}/retry`, { method: 'POST', body: JSON.stringify({ failed_job_id: detail.latest_job_id }) }); setDetail(null); await refresh(); setNote('Processing restarted.'); } catch (e) { setDetailError(message(e)); } }}>Retry processing</button>}</div>}
       {detail.status === 'ready' && <>
         <div className="passage-search"><h4>Search extracted passages</h4><p className="muted">Find text in this paper and open its original page.</p><form onSubmit={e => void searchPaper(e)} className="passage-form"><input name="query" aria-label="Search passage text" required maxLength={200} placeholder="Search for a method, result, or limitation" /><button className="secondary" disabled={searching}>{searching ? 'Searching…' : 'Search'}</button></form>{passages.map(item => <article className="passage" key={item.chunk_id}><div><span>Physical page {item.physical_page}</span><a href={`/api/v1/papers/${detail.paper_id}/file#page=${item.physical_page}`} target="_blank" rel="noreferrer">Open PDF page <ExternalLink size={13} /></a></div><p>{item.excerpt}</p></article>)}</div>
-        <div className="passage-search"><h4>Ask this paper</h4><p className="muted">Answers are grounded in keyword-matched excerpts. Check the linked PDF page for each claim.</p>
+        <div className="passage-search"><h4>Ask this paper</h4><p className="muted">Answers use hybrid retrieval when this paper's semantic index is ready; otherwise they use keyword search. Check the linked PDF page for each claim.</p>
           {!processingNotice?.external_inference_enabled ? <p className="notice">Hosted answers are not configured yet. See the project README for API key setup.</p>
             : !processingNotice.accepted ? <div className="notice"><p>{processingNotice.text}</p><button className="secondary" onClick={async () => { try { await api('/processing-notice/accept', { method: 'POST', body: JSON.stringify({ version: processingNotice.version }) }); setProcessingNotice({ ...processingNotice, accepted: true }); } catch (e) { setDetailError(message(e)); } }}>Accept and enable questions</button></div>
-              : <form onSubmit={e => void askPaper(e)} className="passage-form"><input name="question" aria-label="Question for this paper" required minLength={3} maxLength={500} placeholder="What does the paper say about…?" /><button className="secondary" disabled={asking}>{asking ? 'Answering…' : 'Ask'}</button></form>}
+              : <><div className="review-action"><p>{semanticIndex?.state === 'ready' ? 'Semantic index ready. Questions now use hybrid retrieval.' : semanticIndex?.state === 'building' ? 'Building the semantic index. Keyword answers remain available.' : semanticIndex?.error === 'PROVIDER_QUOTA_EXHAUSTED' ? 'OpenAI project credits are exhausted. Add credits before retrying; keyword answers remain available.' : semanticIndex?.state === 'failed' ? 'Semantic indexing failed. You can retry; keyword answers remain available.' : 'Build a semantic index for this paper to improve passage retrieval. This sends its extracted passages to OpenAI.'}</p>{semanticIndex?.state !== 'ready' && semanticIndex?.state !== 'building' && <button className="secondary" disabled={indexing} onClick={() => void buildIndex()}>{indexing ? 'Starting…' : semanticIndex?.state === 'failed' ? 'Retry semantic index' : 'Build semantic index'}</button>}</div><form onSubmit={e => void askPaper(e)} className="passage-form"><input name="question" aria-label="Question for this paper" required minLength={3} maxLength={500} placeholder="What does the paper say about…?" /><button className="secondary" disabled={asking}>{asking ? 'Answering…' : 'Ask'}</button></form></>}
           {answer && <div className="answer-result" role="status">{answer.stale && <p className="notice">This saved answer uses an older extraction. Ask again for current citations.</p>}{answer.status === 'answered' ? answer.claims.map((claim, index) => <article className="passage" key={index}><p>{claim.text}</p><div><span>Evidence: “{claim.supporting_quote}”</span>{!answer.stale && <a href={`/api/v1/papers/${detail.paper_id}/file#page=${claim.citation.physical_page}`} target="_blank" rel="noreferrer">Page {claim.citation.physical_page} <ExternalLink size={13} /></a>}</div></article>) : <p className="notice">{answer.message}</p>}<p className="quiet">{answer.retrieval_mode.replace('_', ' ')} · {answer.model ?? 'No model call'}</p>{answer.answer_id && <><label className="feedback-category">If it needs work, choose why<select aria-label="Issue category" value={feedbackIssue} onChange={e => setFeedbackIssue(e.target.value as typeof feedbackIssue)}><option value="other">Other issue</option><option value="unsupported">Claim not supported</option><option value="wrong_citation">Wrong citation</option><option value="incomplete">Incomplete answer</option></select></label><div className="dialog-actions"><button className="text-button" onClick={() => void rateAnswer('helpful')}>Helpful</button><button className="text-button" onClick={() => void rateAnswer('not_helpful')}>Needs work</button>{answer.status === 'answered' && !answer.stale && <a className="text-button" href={`/api/v1/answers/${answer.answer_id}/export`} download={`answer-${answer.answer_id}.md`}>Export Markdown</a>}</div></>}{feedbackMessage && <p className="success">{feedbackMessage}</p>}</div>}
           {answerHistory.length > 0 && <div className="answer-history"><h4>Recent questions</h4>{answerHistory.map(saved => <button className="text-button" key={saved.answer_id} onClick={() => { setAnswer(saved); setFeedbackMessage(''); }}>{saved.question} · {saved.created_at ? new Date(saved.created_at).toLocaleDateString() : ''}</button>)}</div>}
         </div>

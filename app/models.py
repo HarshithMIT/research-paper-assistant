@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -126,6 +127,27 @@ class Chunk(Base):
     token_count: Mapped[int] = mapped_column(Integer)
     content_hash: Mapped[str] = mapped_column(String(64))
     embedding_model_id: Mapped[str] = mapped_column(String(100), default="none-keyword-only")
+
+
+class EmbeddingIndex(Base):
+    __tablename__ = "embedding_indexes"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    paper_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("papers.id"), index=True)
+    generation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("generations.id"), index=True)
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id"), unique=True)
+    model_id: Mapped[str] = mapped_column(String(100))
+    dimensions: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(32), default="building")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (UniqueConstraint("generation_id", "model_id", "dimensions"),)
+
+
+class EmbeddingVector(Base):
+    __tablename__ = "embedding_vectors"
+    index_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("embedding_indexes.id"), primary_key=True)
+    chunk_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("chunks.id"), primary_key=True)
+    vector: Mapped[bytes] = mapped_column(LargeBinary)
 
 
 class AnswerRecord(Base):

@@ -32,6 +32,8 @@ from .models import (
     AnswerRecord,
     Chunk,
     Deletion,
+    EmbeddingIndex,
+    EmbeddingVector,
     Generation,
     IdempotencyRecord,
     Job,
@@ -42,13 +44,14 @@ from .models import (
     User,
     now,
 )
-from .openai_provider import EMBEDDING_MODEL, GENERATOR_MODEL, ProviderError
+from .openai_provider import EMBEDDING_MODEL, GENERATOR_MODEL, ProviderError, ProviderQuotaError
 from .pdf import validate_pdf
-from .retrieval import rank_chunks, terms
+from .privacy import PROVIDER_NOTICE_VERSION
+from .retrieval import rank_chunks, rank_hybrid, terms
 from .security import csrf_token
+from .vector_index import unpack_vector
 
 router = APIRouter(prefix="/api/v1")
-PROVIDER_NOTICE_VERSION = "openai-text-2026-10-16"
 
 
 class LibraryInput(BaseModel):
@@ -180,7 +183,7 @@ async def notice(request: Request, user=Depends(current_user)):
         "accepted": user.notice_version == PROVIDER_NOTICE_VERSION,
         "provider": "OpenAI", "generator_model": GENERATOR_MODEL,
         "planned_embedding_model": EMBEDDING_MODEL,
-        "text": "When you ask a question, its text and up to eight extracted PDF excerpts are sent to OpenAI for an answer. The original PDF and your account identifier are not sent. OpenAI says API data is not used to train models by default; abuse-monitoring logs may be retained for up to 30 days. Model responses are requested with storage disabled. This development build does not yet send text for embeddings."}
+        "text": "When you explicitly build a semantic index, extracted passages from that paper are sent to OpenAI for embeddings. Once an index is ready, your question is also sent for an embedding when you ask that paper, then your question and up to eight selected PDF excerpts are sent for an answer. The original PDF and your account identifier are not sent. OpenAI says API data is not used to train models by default; abuse-monitoring logs may be retained for up to 30 days. Answer responses are requested with storage disabled."}
 
 
 @router.post("/processing-notice/accept")
@@ -366,6 +369,64 @@ async def search_passages(paper_id: uuid.UUID, query: str = Query(min_length=1, 
             "excerpt": c.text, "source_hash": c.content_hash} for c in ranked]}
 
 
+@router.get("/papers/{paper_id}/semantic-index")
+async def semantic_index_status(paper_id: uuid.UUID, request: Request,
+                                user=Depends(current_user), session=Depends(get_session)):
+    paper = await owned_paper(session, user, paper_id)
+    provider = request.app.state.embedding_provider
+    index = await session.scalar(select(EmbeddingIndex).where(
+        EmbeddingIndex.generation_id == paper.active_generation_id,
+        EmbeddingIndex.model_id == (provider.model if provider else EMBEDDING_MODEL),
+        EmbeddingIndex.dimensions == (provider.dimensions if provider else 512))) if paper.active_generation_id else None
+    job = await session.get(Job, index.job_id) if index else None
+    return {"state": index.state if index else "not_built",
+            "job_id": str(index.job_id) if index else None,
+            "error": job.error_code if job else None,
+            "model": index.model_id if index else (provider.model if provider else EMBEDDING_MODEL),
+            "dimensions": index.dimensions if index else (provider.dimensions if provider else 512)}
+
+
+@router.post("/papers/{paper_id}/semantic-index", status_code=202)
+async def build_semantic_index(paper_id: uuid.UUID, request: Request,
+                               user=Depends(current_user), session=Depends(get_session)):
+    provider = request.app.state.embedding_provider
+    if provider is None:
+        raise Problem(503, "INFERENCE_NOT_CONFIGURED", "Semantic indexing needs an API key.")
+    if user.notice_version != PROVIDER_NOTICE_VERSION:
+        raise Problem(409, "NOTICE_REQUIRED", "Review and accept the external processing notice.")
+    await lock_account(session, user)
+    paper = await owned_paper(session, user, paper_id)
+    if paper.state != "ready" or not paper.active_generation_id:
+        raise Problem(409, "PAPER_NOT_READY", "This paper is not searchable yet.")
+    index = await session.scalar(select(EmbeddingIndex).where(
+        EmbeddingIndex.generation_id == paper.active_generation_id,
+        EmbeddingIndex.model_id == provider.model,
+        EmbeddingIndex.dimensions == provider.dimensions))
+    if index is None:
+        job = Job(owner_id=user.id, paper_id=paper.id, kind="embed", state="queued",
+                  stage="embedding")
+        session.add(job)
+        await session.flush()
+        index = EmbeddingIndex(paper_id=paper.id, generation_id=paper.active_generation_id,
+            job_id=job.id, model_id=provider.model, dimensions=provider.dimensions,
+            state="building")
+        session.add(index)
+    elif index.state == "failed":
+        job = await session.get(Job, index.job_id)
+        await session.execute(delete(EmbeddingVector).where(EmbeddingVector.index_id == index.id))
+        job.state = "queued"
+        job.stage = "embedding"
+        job.progress = 0
+        job.error_code = None
+        job.lease_expires_at = None
+        job.updated_at = now()
+        index.state = "building"
+    await session.commit()
+    return {"state": index.state, "job_id": str(index.job_id), "error": None,
+            "model": index.model_id,
+            "dimensions": index.dimensions}
+
+
 @router.post("/papers/{paper_id}/answers")
 async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Request,
                           user=Depends(current_user), session=Depends(get_session)):
@@ -382,7 +443,29 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
         raise Problem(422, "QUERY_INVALID", "Ask a question with specific search terms.")
     rows = (await session.execute(select(Chunk, Page).join(Page, Chunk.page_id == Page.id).where(
         Chunk.generation_id == generation_id))).all()
-    ranked = rank_chunks([chunk for chunk, _ in rows], data.question, limit=40)
+    chunks = [chunk for chunk, _ in rows]
+    retrieval_mode = "keyword_only"
+    embedding_provider = request.app.state.embedding_provider
+    index = await session.scalar(select(EmbeddingIndex).where(
+        EmbeddingIndex.generation_id == generation_id,
+        EmbeddingIndex.model_id == embedding_provider.model,
+        EmbeddingIndex.dimensions == embedding_provider.dimensions,
+        EmbeddingIndex.state == "ready")) if embedding_provider is not None else None
+    if index:
+        try:
+            query_vector = (await embedding_provider.embed([data.question]))[0]
+            vector_rows = (await session.execute(select(EmbeddingVector).where(
+                EmbeddingVector.index_id == index.id))).scalars().all()
+            vectors = {row.chunk_id: unpack_vector(row.vector, index.dimensions)
+                       for row in vector_rows}
+            ranked = rank_hybrid(chunks, data.question, vectors, query_vector, limit=40)
+            retrieval_mode = "hybrid"
+        except ProviderQuotaError as exc:
+            raise Problem(503, "PROVIDER_QUOTA_EXHAUSTED", str(exc)) from exc
+        except ProviderError as exc:
+            raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
+    else:
+        ranked = rank_chunks(chunks, data.question, limit=40)
     pages_by_chunk = {chunk.id: page for chunk, page in rows}
     evidence = []
     total_chars = 0
@@ -398,9 +481,11 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
             chunk.text, chunk.content_hash, page.text, page.text_hash))
     if not evidence:
         return {"status": "abstained", "message": "No matching text was found in this paper.",
-                "claims": [], "retrieval_mode": "keyword_only", "model": None}
+                "claims": [], "retrieval_mode": retrieval_mode, "model": None}
     try:
         generated = await provider.answer(data.question, evidence)
+    except ProviderQuotaError as exc:
+        raise Problem(503, "PROVIDER_QUOTA_EXHAUSTED", str(exc)) from exc
     except ProviderError as exc:
         raise Problem(503, "PROVIDER_UNAVAILABLE", str(exc), True) from exc
     try:
@@ -416,10 +501,10 @@ async def answer_question(paper_id: uuid.UUID, data: QuestionInput, request: Req
             raise Problem(409, "SOURCE_CHANGED", "The paper changed while answering. Try again.")
         record = AnswerRecord(owner_id=user.id, paper_id=paper_id,
             generation_id=generation_id, question=data.question, result=result,
-            retrieval_mode="keyword_only", model_id=provider.model)
+            retrieval_mode=retrieval_mode, model_id=provider.model)
         fresh.add(record)
         await fresh.commit()
-    return {"answer_id": str(record.id), **result, "retrieval_mode": "keyword_only",
+    return {"answer_id": str(record.id), **result, "retrieval_mode": retrieval_mode,
             "model": provider.model}
 
 
@@ -517,6 +602,13 @@ async def purge_deleted(app):
                         AnswerRecord.id.in_(answer_ids)))
                 generation_ids = list(await session.scalars(select(Generation.id).where(Generation.paper_id == paper.id)))
                 if generation_ids:
+                    index_ids = list(await session.scalars(select(EmbeddingIndex.id).where(
+                        EmbeddingIndex.generation_id.in_(generation_ids))))
+                    if index_ids:
+                        await session.execute(delete(EmbeddingVector).where(
+                            EmbeddingVector.index_id.in_(index_ids)))
+                        await session.execute(delete(EmbeddingIndex).where(
+                            EmbeddingIndex.id.in_(index_ids)))
                     await session.execute(delete(Chunk).where(Chunk.generation_id.in_(generation_ids)))
                     await session.execute(delete(Page).where(Page.generation_id.in_(generation_ids)))
                     await session.execute(delete(Generation).where(Generation.id.in_(generation_ids)))

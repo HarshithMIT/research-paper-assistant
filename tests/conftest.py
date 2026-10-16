@@ -51,7 +51,7 @@ def test_app(tmp_path, monkeypatch):
     monkeypatch.setenv("RPA_AUTH_SECRET", secret)
     command.upgrade(Config("alembic.ini"), "head")
     settings = Settings(database_url=db_url, data_dir=tmp_path / "private", auth_secret=secret,
-                        max_papers=2)
+                        max_papers=2, openai_api_key="")
     return create_app(settings)
 
 

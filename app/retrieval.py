@@ -1,8 +1,4 @@
-"""Small local BM25 baseline over a paper's active chunks.
-
-This is intentionally keyword-only. It keeps private text on the local machine
-and provides a measurable baseline for future vector/hybrid retrieval.
-"""
+"""Local BM25 and reciprocal-rank fusion over active paper chunks."""
 
 import math
 import re
@@ -50,3 +46,20 @@ def rank_chunks(chunks: list, query: str, limit: int = 20) -> list:
             scored.append((score, chunk))
     scored.sort(key=lambda pair: (-pair[0], pair[1].physical_page, pair[1].start_offset))
     return [chunk for _, chunk in scored[:limit]]
+
+
+def rank_hybrid(chunks: list, query: str, vectors: dict,
+                query_vector: list[float], limit: int = 20) -> list:
+    """Fuse complete keyword and dense rankings without comparing raw scores."""
+    keyword = rank_chunks(chunks, query, limit=len(chunks))
+    dense = sorted((chunk for chunk in chunks if chunk.id in vectors),
+                   key=lambda chunk: (-sum(a * b for a, b in zip(
+                       vectors[chunk.id], query_vector, strict=True)),
+                       chunk.physical_page, chunk.start_offset))
+    combined = {}
+    for candidates in (keyword, dense):
+        for position, chunk in enumerate(candidates, 1):
+            combined[chunk.id] = combined.get(chunk.id, 0) + 1 / (60 + position)
+    return sorted((chunk for chunk in chunks if chunk.id in combined),
+                  key=lambda chunk: (-combined[chunk.id], chunk.physical_page,
+                                     chunk.start_offset))[:limit]

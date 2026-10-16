@@ -8,17 +8,22 @@ from .main import create_app
 
 async def main(once: bool):
     app = create_app()
-    while True:
-        worked = await run_once(app)
-        if once:
-            break
-        if not worked:
-            await asyncio.sleep(1)
-    await app.state.engine.dispose()
+    try:
+        while True:
+            worked = await run_once(app)
+            if once:
+                break
+            if not worked:
+                await asyncio.sleep(1)
+    finally:
+        await app.state.engine.dispose()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    asyncio.run(main(args.once))
+    try:
+        asyncio.run(main(args.once))
+    except KeyboardInterrupt:
+        pass
