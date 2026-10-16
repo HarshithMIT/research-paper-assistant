@@ -66,6 +66,7 @@ function Brand() { return <div className="brand"><span className="brand-icon"><B
 type UploadRow = { id: string; file: File; status: 'uploading' | 'done' | 'failed'; detail: string };
 type DialogState = { kind: 'create' | 'rename' | 'delete-library' | 'account' } | { kind: 'edit' | 'delete-paper'; paper: Paper } | null;
 type Passage = { chunk_id: string; physical_page: number; start_offset: number; end_offset: number; excerpt: string; source_hash: string };
+type LibraryPassage = Passage & { paper_id: string; paper_title: string; generation_id: string };
 type ProcessingNotice = { version: string; external_inference_enabled: boolean; accepted: boolean; provider: string; generator_model: string; text: string };
 type SemanticIndex = { state: 'not_built' | 'building' | 'ready' | 'failed'; job_id: string | null; error: string | null; model: string; dimensions: number };
 type Answer = { answer_id?: string; question?: string; created_at?: string; stale?: boolean; status: 'answered' | 'abstained' | 'needs_clarification'; message: string; retrieval_mode: string; model: string | null; claims: { text: string; supporting_quote: string; citation: { physical_page: number; printed_page_label: string | null; excerpt: string } }[] };
@@ -89,6 +90,10 @@ export default function App() {
   const [detail, setDetail] = useState<Paper | null>(null);
   const [passages, setPassages] = useState<Passage[]>([]);
   const [searching, setSearching] = useState(false);
+  const [libraryPassages, setLibraryPassages] = useState<LibraryPassage[]>([]);
+  const [librarySearchStatus, setLibrarySearchStatus] = useState<'idle' | 'searching' | 'done'>('idle');
+  const [librarySearchError, setLibrarySearchError] = useState('');
+  const librarySearchSeq = useRef(0);
   const [detailError, setDetailError] = useState('');
   const [processingNotice, setProcessingNotice] = useState<ProcessingNotice | null>(null);
   const [semanticIndex, setSemanticIndex] = useState<SemanticIndex | null>(null);
@@ -116,6 +121,8 @@ export default function App() {
   }
   useEffect(() => { void initialize(); }, []);
   useEffect(() => {
+    librarySearchSeq.current += 1;
+    setLibraryPassages([]); setLibrarySearchStatus('idle'); setLibrarySearchError('');
     setDetail(null); setPapers([]); setQuery(''); setUploads([]);
     if (!selected) return;
     let cancelled = false;
@@ -141,6 +148,8 @@ export default function App() {
   }, [detail, semanticIndex?.state]);
 
   async function refresh() {
+    librarySearchSeq.current += 1;
+    setLibraryPassages([]); setLibrarySearchStatus('idle'); setLibrarySearchError('');
     await initialize();
     if (selected) {
       const page = await api<Page<Paper>>(`/libraries/${selected}/papers?limit=100`);
@@ -181,6 +190,24 @@ export default function App() {
       setPassages(data.items);
       if (!data.items.length) setDetailError('No matching passages in this paper.');
     } catch (e) { setDetailError(message(e)); } finally { setSearching(false); }
+  }
+  async function searchLibrary(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!selected) return;
+    const searchText = String(new FormData(e.currentTarget).get('query') || '').trim();
+    if (!searchText) return;
+    const sequence = ++librarySearchSeq.current;
+    setLibraryPassages([]); setLibrarySearchError(''); setLibrarySearchStatus('searching');
+    try {
+      const data = await api<{ items: LibraryPassage[] }>(`/libraries/${selected}/passages?query=${encodeURIComponent(searchText)}`);
+      if (librarySearchSeq.current === sequence) {
+        setLibraryPassages(data.items); setLibrarySearchStatus('done');
+      }
+    } catch (e) {
+      if (librarySearchSeq.current === sequence) {
+        setLibrarySearchError(message(e)); setLibrarySearchStatus('idle');
+      }
+    }
   }
   async function askPaper(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); if (!detail) return;
@@ -277,6 +304,7 @@ export default function App() {
         {paperLoading ? <div className="empty-state" role="status"><LoaderCircle className="spin" /> Loading papers…</div> : !papers.length ? <div className="empty-state"><div className="empty-icon"><FileText size={34} strokeWidth={1.4} /></div><h2>Your next idea belongs here.</h2><p>Add research papers to start building this library.<br />Choose one PDF or upload a whole reading list.</p><button className="secondary" disabled={uploading} onClick={() => fileInput.current?.click()}><Plus size={17} /> Choose PDF files</button><span className="quiet">PDF only · Up to 25 MB and 100 pages per file</span></div>
         : !visible.length ? <div className="empty-state"><Search size={28} /><h2>No papers match “{query}”</h2><button className="text-button" onClick={() => setQuery('')}>Clear search</button></div>
         : <div className="paper-list"><div className="table-labels"><span>PAPER</span><span>STATUS</span><span>ADDED</span><span /></div>{visible.map(paper => <article className="paper-row" key={paper.paper_id}><button className="paper-name" onClick={() => void openPaper(paper)}><span className="pdf-icon"><FileText size={22} /></span><span><strong>{paper.title}</strong><small>{paper.authors.length ? `${paper.authors.join(', ')} · ` : ''}{paper.page_count} pages · {size(paper.size_bytes)}</small></span></button><span className={`status-tag status-${paper.status}`}>{statusText[paper.status] ?? paper.status}</span><time dateTime={paper.created_at}>{new Date(paper.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</time><button className="icon-button" aria-label={`Open details for ${paper.title}`} onClick={() => void openPaper(paper)}><ChevronRight size={18} /></button></article>)}</div>}
+        {papers.some(p => p.status === 'ready') && <div className="library-passage-search"><h3>Search passages across this library</h3><p className="muted">Keyword search stays on this computer. Results link to the original PDF page.</p><form onSubmit={e => void searchLibrary(e)} className="passage-form"><input name="query" aria-label="Search library passages" required maxLength={200} placeholder="Find a method, result, or limitation" /><button className="secondary" disabled={librarySearchStatus === 'searching'}>{librarySearchStatus === 'searching' ? 'Searching…' : 'Search passages'}</button></form>{librarySearchError && <p className="error" role="alert">{librarySearchError}</p>}{librarySearchStatus === 'done' && !libraryPassages.length && <p className="muted" role="status">No matching passages in ready papers.</p>}{libraryPassages.length > 0 && <div aria-live="polite">{libraryPassages.map(item => <article className="passage" key={item.chunk_id}><div><span>{item.paper_title} · Physical page {item.physical_page}</span><a href={`/api/v1/papers/${item.paper_id}/file#page=${item.physical_page}`} target="_blank" rel="noreferrer">Open PDF page <ExternalLink size={13} /></a></div><p>{item.excerpt}</p></article>)}</div>}</div>}
         </section>}
       <footer className="workspace-footer"><span>Built around your sources.</span><span><ShieldCheck size={14} /> Private by default</span></footer>
       </main>

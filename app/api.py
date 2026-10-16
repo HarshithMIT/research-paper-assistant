@@ -375,6 +375,32 @@ async def search_passages(paper_id: uuid.UUID, query: str = Query(min_length=1, 
             "excerpt": c.text, "source_hash": c.content_hash} for c in ranked]}
 
 
+@router.get("/libraries/{library_id}/passages")
+async def search_library_passages(library_id: uuid.UUID,
+                                  query: str = Query(min_length=1, max_length=200),
+                                  limit: int = Query(20, ge=1, le=20),
+                                  user=Depends(current_user), session=Depends(get_session)):
+    await owned_library(session, user, library_id)
+    if not terms(query):
+        raise Problem(422, "QUERY_INVALID", "Enter a search term.")
+    rows = (await session.execute(select(Chunk, Paper).join(
+        Paper, Chunk.generation_id == Paper.active_generation_id).join(
+        Library, Paper.library_id == Library.id).where(
+        Paper.library_id == library_id, Paper.owner_id == user.id,
+        Paper.deleted_at.is_(None), Paper.state == "ready",
+        Library.owner_id == user.id, Library.deleted_at.is_(None)).order_by(
+        Paper.id, Chunk.physical_page, Chunk.start_offset, Chunk.id))).all()
+    papers_by_chunk = {chunk.id: paper for chunk, paper in rows}
+    ranked = rank_chunks([chunk for chunk, _ in rows], query, limit=limit)
+    return {"library_id": str(library_id), "mode": "keyword_only", "items": [
+        {"paper_id": str(papers_by_chunk[c.id].id),
+         "paper_title": papers_by_chunk[c.id].title,
+         "generation_id": str(c.generation_id), "chunk_id": str(c.id),
+         "physical_page": c.physical_page, "start_offset": c.start_offset,
+         "end_offset": c.end_offset, "excerpt": c.text,
+         "source_hash": c.content_hash} for c in ranked]}
+
+
 @router.get("/papers/{paper_id}/semantic-index")
 async def semantic_index_status(paper_id: uuid.UUID, request: Request,
                                 user=Depends(current_user), session=Depends(get_session)):

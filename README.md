@@ -1,6 +1,6 @@
 # Research Paper Assistant
 
-A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, keyword passage search, review of weak extractions, deletion, and consent-gated grounded answers with saved history, feedback, and Markdown export. A per-paper semantic index enables hybrid retrieval for answers. Hosted answers and indexing require a Gemini API key. It does not yet compare papers.
+A private local workspace for research PDFs. The current development build supports accounts, libraries, PDF upload, page text extraction, per-paper and library-wide keyword passage search, review of weak extractions, deletion, and consent-gated grounded answers with saved history, feedback, and Markdown export. A per-paper semantic index enables hybrid retrieval for answers. Hosted answers and indexing require a Gemini API key. It does not yet compare papers.
 
 ## Run on Windows
 
@@ -58,7 +58,7 @@ The tests cover authentication, CSRF and origin checks, account isolation, quota
 | FR07 | Immediate logical deletion and retryable active-file cleanup implemented. Backup expiry and restore testing are pending. |
 | FR08 | Gemini processing notice and per-account acceptance are implemented. Switching providers invalidates prior acceptance. External calls remain disabled without a local API key. |
 | FR09–14 | Durable database jobs, page text snapshots, offsets, page-bounded chunks, partial extraction review, retry, OCR detection, and optional generation-bound embedding indexes are implemented. Geometry, robust multi-column/table handling, and reindexing remain. |
-| FR15–20 | Private BM25 passage search and consent-gated hybrid retrieval for answers are available. Index vectors are stored locally. Reranking and hybrid evaluation remain. |
+| FR15–20 | Private BM25 passage search within one paper or across ready papers in one library, plus consent-gated hybrid retrieval for single-paper answers, is available. Search results retain paper, generation, page, and offset provenance. Index vectors are stored locally. Selected multi-paper answer scope, reranking, and hybrid evaluation remain. |
 | FR21–33 | A single-paper answer baseline uses structured output, exact-quote checks, server-owned page citations, and abstention. Answers and one editable feedback record per answer are stored locally and removed with the paper; current completed answers can be exported as Markdown with provenance. An exploratory, resumable local Recall@5 runner validates labeled spans and pins run artifacts, but currently scores BM25 only. Semantic support still requires human evaluation. Multi-turn conversations, comparison, other export formats, full evaluation, and cost tracking remain. |
 | NFR01–12 | Tests currently cover parts of security, privacy, and reproducibility. Benchmarks, public security controls, recovery, usability, and accessibility reviews remain. |
 
@@ -77,9 +77,9 @@ Google's [model list](https://ai.google.dev/gemini-api/docs/models), [embedding 
 
 ## Next implementation milestones
 
-1. Run consented paper-level Gemini indexing and answers, then set spending budgets before any broader pilot.
-2. Evaluate hybrid retrieval and citation faithfulness against the keyword baseline, then add reranking only if the benchmark supports it.
-3. Add multi-turn conversation, comparison, usage budgets, and the complete generation/human evaluation runner.
-4. Build the human-reviewed benchmark, run all release gates, and test Docker, deployment, backups, accessibility, and usability.
+1. Add selected-paper, multi-paper retrieval and evidence-backed comparison, keeping the keyword path usable without external calls.
+2. Build the human-reviewed benchmark and evaluate retrieval and citation faithfulness against the keyword baseline before adding reranking.
+3. Add multi-turn conversation, usage budgets, and the complete generation/human evaluation runner. Run hosted evaluations only with appropriate data consent and a configured quota.
+4. Run all release gates and test Docker, deployment, backups, accessibility, and usability.
 
 The controlling requirement document is `Research_Paper_Assistant_SRS.docx` supplied by the project owner; it is reference material, not a runtime configuration file.

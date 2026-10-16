@@ -4,6 +4,10 @@
 .status-parsing,.status-indexing{color:#476688;background:#edf4fa;border-color:#d7e4ee}
 .paper-detail h4{font-size:13px;margin:0 0 4px}
 .passage-search{border-top:1px solid #e6ebe1;padding-top:21px;margin-top:18px}
+.library-passage-search{border-top:1px solid #e6ebe1;padding:21px;max-height:650px;overflow:auto}
+.library-passage-search h3{font-size:15px;margin-bottom:4px}
+.library-passage-search .muted{font-size:11px;margin-bottom:14px}
+.library-passage-search .passage>div span{overflow-wrap:anywhere}
 .passage-search .muted{font-size:11px;margin-bottom:12px}
 .passage-form{display:flex;gap:7px;margin-bottom:15px}
 .passage-form input{margin:0;flex:1;min-width:0}
